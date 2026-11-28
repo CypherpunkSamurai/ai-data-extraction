@@ -16,12 +16,20 @@ LIMITATIONS:
 """
 
 import json
-import sqlite3
-from pathlib import Path
-from datetime import datetime
-import platform
 import os
+import platform
+import sqlite3
 from collections import defaultdict
+from datetime import datetime
+from pathlib import Path
+
+from extraction_helpers import (
+    ensure_unicode_stdio,
+    parse_export_dir_arg,
+    read_text_lossless,
+    write_chat_exports,
+)
+
 
 def find_cursor_installations():
     """Find all Cursor installation directories"""
@@ -33,17 +41,17 @@ def find_cursor_installations():
     if system == "Darwin":  # macOS
         base_dirs = [
             home / "Library/Application Support",
-            home / ".config"
+            home / ".config",
         ]
     elif system == "Linux":
         base_dirs = [
             home / ".config",
-            home / ".local/share"
+            home / ".local/share",
         ]
     elif system == "Windows":
         base_dirs = [
             Path(os.environ.get('APPDATA', home / 'AppData/Roaming')),
-            Path(os.environ.get('LOCALAPPDATA', home / 'AppData/Local'))
+            Path(os.environ.get('LOCALAPPDATA', home / 'AppData/Local')),
         ]
     else:
         base_dirs = [home / ".config"]
@@ -58,7 +66,64 @@ def find_cursor_installations():
 
     return list(set(locations))
 
-def extract_aiservice_conversations(db_path, workspace_id):
+
+def _extract_code_context(selections):
+    ctx = []
+    for sel in selections or []:
+        if not isinstance(sel, dict):
+            continue
+        uri = sel.get('uri')
+        if isinstance(uri, dict) and 'fsPath' in uri:
+            ctx.append({
+                'file': uri['fsPath'],
+                'code': sel.get('text', sel.get('rawText', '')),
+                'range': sel.get('range'),
+            })
+    return ctx
+
+
+def _populate_assistant_bubble_fields(msg, bubble_data):
+    """Attach model, thinking, code blocks, diffs and tool metadata from a bubble."""
+    if 'modelId' in bubble_data:
+        msg['model'] = bubble_data['modelId']
+    elif 'model' in bubble_data:
+        msg['model'] = bubble_data['model']
+    elif 'modelName' in bubble_data:
+        msg['model'] = bubble_data['modelName']
+
+    if bubble_data.get('createdAt') is not None:
+        msg['timestamp'] = bubble_data['createdAt']
+
+    if bubble_data.get('thinking'):
+        msg['thinking'] = bubble_data['thinking']
+
+    if bubble_data.get('toolFormerData'):
+        msg['tool_former_data'] = bubble_data['toolFormerData']
+
+    if 'codeBlocks' in bubble_data and bubble_data['codeBlocks']:
+        msg['code_blocks'] = bubble_data['codeBlocks']
+
+    if 'suggestedCodeBlocks' in bubble_data and bubble_data['suggestedCodeBlocks']:
+        msg['suggested_code_blocks'] = bubble_data['suggestedCodeBlocks']
+
+    if 'diffHistories' in bubble_data and bubble_data['diffHistories']:
+        msg['diff_histories'] = bubble_data['diffHistories']
+
+    if 'toolResults' in bubble_data and bubble_data['toolResults']:
+        msg['tool_results'] = bubble_data['toolResults']
+
+
+def _load_workspace_json(db_path):
+    ws_file = Path(db_path).parent / 'workspace.json'
+    if not ws_file.exists():
+        return None
+    try:
+        return json.loads(read_text_lossless(ws_file))
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+def extract_aiservice_conversations(db_path, workspace_id, db_records=None):
     """Extract OLD Cursor format (pre-v0.43) aiService prompts and generations"""
     conversations = []
 
@@ -66,11 +131,9 @@ def extract_aiservice_conversations(db_path, workspace_id):
         conn = sqlite3.connect(Path(db_path).resolve().as_uri() + '?mode=ro', uri=True)
         cursor = conn.cursor()
 
-        # Get prompts
         cursor.execute("SELECT value FROM ItemTable WHERE key = 'aiService.prompts'")
         prompts_result = cursor.fetchone()
 
-        # Get generations
         cursor.execute("SELECT value FROM ItemTable WHERE key = 'aiService.generations'")
         gens_result = cursor.fetchone()
 
@@ -78,7 +141,6 @@ def extract_aiservice_conversations(db_path, workspace_id):
             prompts = json.loads(prompts_result[0]) if prompts_result else []
             generations = json.loads(gens_result[0]) if gens_result else []
 
-            # Pair prompts with generations
             max_len = max(len(prompts), len(generations))
 
             for i in range(max_len):
@@ -89,7 +151,7 @@ def extract_aiservice_conversations(db_path, workspace_id):
                     messages.append({
                         'role': 'user',
                         'content': prompt.get('text', ''),
-                        'command_type': prompt.get('commandType')
+                        'command_type': prompt.get('commandType'),
                     })
 
                 if i < len(generations):
@@ -98,44 +160,51 @@ def extract_aiservice_conversations(db_path, workspace_id):
                         'role': 'assistant',
                         'content': gen.get('text', gen.get('message', '')),
                     }
-                    # Extract model if available
                     if 'model' in gen:
                         msg['model'] = gen['model']
                     elif 'modelId' in gen:
                         msg['model'] = gen['modelId']
-                    
+
                     messages.append(msg)
 
                 if messages:
-                    # Try to get model from generation data
                     model = None
                     if i < len(generations):
                         gen = generations[i]
                         if isinstance(gen, dict):
                             model = gen.get('model') or gen.get('modelId') or gen.get('modelName')
-                    
-                    # Add model to assistant messages
+
                     for msg in messages:
-                        if isinstance(msg, dict) and msg.get('role') == 'assistant':
+                        if isinstance(msg, dict) and msg.get('role') == 'assistant' and model and not msg.get('model'):
                             msg['model'] = model
-                    
+
                     conv = {
                         'messages': messages,
                         'source': 'cursor-aiservice',
-                        'workspace_id': workspace_id
+                        'workspace_id': workspace_id,
                     }
                     if model:
                         conv['model'] = model
-                    
+
                     conversations.append(conv)
 
+            if db_records is not None:
+                db_records.append({
+                    'db_path': str(db_path),
+                    'source': 'cursor-aiservice',
+                    'workspace_id': workspace_id,
+                    'prompts_count': len(prompts),
+                    'generations_count': len(generations),
+                })
+
         conn.close()
-    except Exception as e:
+    except Exception:
         pass
 
     return conversations
 
-def extract_workspace_composers(db_path, workspace_id):
+
+def extract_workspace_composers(db_path, workspace_id, db_records=None):
     """Extract workspace-specific composer data (pre-migration to global storage)"""
     conversations = []
 
@@ -151,6 +220,7 @@ def extract_workspace_composers(db_path, workspace_id):
 
             if isinstance(data, dict) and 'allComposers' in data:
                 all_composers = data['allComposers']
+                composer_metas = []
 
                 if isinstance(all_composers, list):
                     for composer_data in all_composers:
@@ -170,19 +240,16 @@ def extract_workspace_composers(db_path, workspace_id):
                             if bubble_type == 1:  # User
                                 msg = {
                                     'role': 'user',
-                                    'content': text
+                                    'content': text,
                                 }
+                                if bubble.get('createdAt') is not None:
+                                    msg['timestamp'] = bubble['createdAt']
 
                                 context = bubble.get('context', {})
-                                if context and 'selections' in context:
-                                    ctx = []
-                                    for sel in context['selections']:
-                                        if 'uri' in sel and 'fsPath' in sel['uri']:
-                                            ctx.append({
-                                                'file': sel['uri']['fsPath'],
-                                                'code': sel.get('text', sel.get('rawText', '')),
-                                                'range': sel.get('range')
-                                            })
+                                if isinstance(context, dict):
+                                    ctx = _extract_code_context(
+                                        context.get('selections') or context.get('fileSelections')
+                                    )
                                     if ctx:
                                         msg['code_context'] = ctx
                                         code_contexts.extend(ctx)
@@ -192,39 +259,54 @@ def extract_workspace_composers(db_path, workspace_id):
                             elif bubble_type == 2:  # AI
                                 msg = {
                                     'role': 'assistant',
-                                    'content': text
+                                    'content': text,
                                 }
-
-                                # Extract model name if available
-                                if 'modelId' in bubble:
-                                    msg['model'] = bubble['modelId']
-                                elif 'model' in bubble:
-                                    msg['model'] = bubble['model']
-                                elif 'modelName' in bubble:
-                                    msg['model'] = bubble['modelName']
-
-                                if 'codeBlocks' in bubble and bubble['codeBlocks']:
-                                    msg['code_blocks'] = bubble['codeBlocks']
-
-                                if 'suggestedCodeBlocks' in bubble and bubble['suggestedCodeBlocks']:
-                                    msg['suggested_code_blocks'] = bubble['suggestedCodeBlocks']
-                                    diffs.extend(bubble['suggestedCodeBlocks'])
-
-                                if 'diffHistories' in bubble and bubble['diffHistories']:
-                                    msg['diff_histories'] = bubble['diffHistories']
-                                    diffs.extend(bubble['diffHistories'])
+                                _populate_assistant_bubble_fields(msg, bubble)
+                                if msg.get('suggested_code_blocks'):
+                                    diffs.extend(msg['suggested_code_blocks'])
+                                if msg.get('diff_histories'):
+                                    diffs.extend(msg['diff_histories'])
 
                                 messages.append(msg)
 
+                            elif (
+                                bubble_type == 3
+                                or str(bubble_type).lower() == 'system'
+                                or str(bubble.get('role') or '').lower() == 'system'
+                                or text
+                            ):
+                                msg = {
+                                    'role': (
+                                        'system'
+                                        if (
+                                            bubble_type == 3
+                                            or str(bubble_type).lower() == 'system'
+                                            or str(bubble.get('role') or '').lower() == 'system'
+                                        )
+                                        else str(bubble.get('role') or 'assistant')
+                                    ),
+                                    'content': text,
+                                    'bubble_type': bubble_type,
+                                }
+                                if bubble.get('createdAt') is not None:
+                                    msg['timestamp'] = bubble['createdAt']
+                                _populate_assistant_bubble_fields(msg, bubble)
+                                messages.append(msg)
+
+                        extra_composer_meta = {
+                            k: v for k, v in composer_data.items() if k != 'conversation'
+                        }
+                        if extra_composer_meta:
+                            composer_metas.append(extra_composer_meta)
+
                         if messages:
-                            # Get model from modelConfig
-                            model = composer_data.get('modelConfig', {}).get('modelName')
-                            
-                            # Add model to all assistant messages
+                            model = (composer_data.get('modelConfig') or {}).get('modelName')
+
                             for msg in messages:
                                 if isinstance(msg, dict) and msg.get('role') == 'assistant':
-                                    msg['model'] = model
-                            
+                                    if model and not msg.get('model'):
+                                        msg['model'] = model
+
                             conversations.append({
                                 'messages': messages,
                                 'source': 'cursor-workspace-composer',
@@ -233,29 +315,45 @@ def extract_workspace_composers(db_path, workspace_id):
                                 'workspace_id': workspace_id,
                                 'model': model,
                                 'has_code_context': len(code_contexts) > 0,
-                                'has_diffs': len(diffs) > 0
+                                'has_diffs': len(diffs) > 0,
                             })
 
+                if db_records is not None and composer_metas:
+                    db_records.append({
+                        'db_path': str(db_path),
+                        'source': 'cursor-workspace-composer',
+                        'workspace_id': workspace_id,
+                        'workspace': _load_workspace_json(db_path),
+                        'composers': composer_metas,
+                    })
+
         conn.close()
-    except Exception as e:
+    except Exception:
         pass
 
     return conversations
 
-def extract_chat_mode(db_path, workspace_id):
+
+def extract_chat_mode(db_path, workspace_id, db_records=None):
     """Extract Chat mode conversations"""
     conversations = []
 
     try:
         conn = sqlite3.connect(Path(db_path).resolve().as_uri() + '?mode=ro', uri=True)
         cursor = conn.cursor()
-        cursor.execute("SELECT value FROM ItemTable WHERE key = 'workbench.panel.aichat.view.aichat.chatdata'")
+        cursor.execute(
+            "SELECT value FROM ItemTable WHERE key = 'workbench.panel.aichat.view.aichat.chatdata'"
+        )
         result = cursor.fetchone()
 
         if result:
             data = json.loads(result[0])
+            tab_metas = []
             if 'tabs' in data:
                 for tab in data['tabs']:
+                    tab_extra = {k: v for k, v in tab.items() if k != 'bubbles'}
+                    if tab_extra:
+                        tab_metas.append(tab_extra)
                     if 'bubbles' in tab and len(tab['bubbles']) > 0:
                         messages = []
                         code_context = []
@@ -267,18 +365,15 @@ def extract_chat_mode(db_path, workspace_id):
 
                             msg = {
                                 'role': 'user' if bubble_type == 'user' else 'assistant',
-                                'content': content
+                                'content': content,
                             }
+                            if bubble.get('createdAt') is not None:
+                                msg['timestamp'] = bubble['createdAt']
+                            if bubble.get('thinking'):
+                                msg['thinking'] = bubble['thinking']
 
                             if 'selections' in bubble and bubble['selections']:
-                                ctx = []
-                                for sel in bubble['selections']:
-                                    if 'uri' in sel and 'fsPath' in sel['uri']:
-                                        ctx.append({
-                                            'file': sel['uri']['fsPath'],
-                                            'code': sel.get('text', sel.get('rawText', '')),
-                                            'range': sel.get('range')
-                                        })
+                                ctx = _extract_code_context(bubble['selections'])
                                 if ctx:
                                     msg['code_context'] = ctx
                                     code_context.extend(ctx)
@@ -297,14 +392,24 @@ def extract_chat_mode(db_path, workspace_id):
                                 'tab_id': tab.get('tabId'),
                                 'workspace_id': workspace_id,
                                 'has_code_context': len(code_context) > 0,
-                                'has_diffs': len(suggested_diffs) > 0
+                                'has_diffs': len(suggested_diffs) > 0,
                             })
 
+            if db_records is not None and tab_metas:
+                db_records.append({
+                    'db_path': str(db_path),
+                    'source': 'cursor-chat',
+                    'workspace_id': workspace_id,
+                    'workspace': _load_workspace_json(db_path),
+                    'tabs': tab_metas,
+                })
+
         conn.close()
-    except Exception as e:
+    except Exception:
         pass
 
     return conversations
+
 
 def extract_bubbles_for_composer(cursor, composer_id):
     """Extract separate bubble storage for a composer"""
@@ -313,7 +418,7 @@ def extract_bubbles_for_composer(cursor, composer_id):
     try:
         cursor.execute(
             "SELECT key, value FROM cursorDiskKV WHERE key >= ? AND key < ? ORDER BY rowid",
-            (f'bubbleId:{composer_id}:', f'bubbleId:{composer_id};')
+            (f'bubbleId:{composer_id}:', f'bubbleId:{composer_id};'),
         )
 
         for key, value in cursor.fetchall():
@@ -324,64 +429,61 @@ def extract_bubbles_for_composer(cursor, composer_id):
                 bubble_data = json.loads(value)
                 bubble_type = bubble_data.get('type')
                 text = bubble_data.get('text', '')
+                is_system_bubble = (
+                    bubble_type == 3
+                    or str(bubble_type).lower() == 'system'
+                    or str(bubble_data.get('role') or '').lower() == 'system'
+                )
+                role = (
+                    'user' if bubble_type == 1
+                    else ('system' if is_system_bubble else 'assistant')
+                )
 
                 msg = {
-                    'role': 'user' if bubble_type == 1 else 'assistant',
+                    'role': role,
                     'content': text,
-                    'bubble_id': key.split(':')[2]
+                    'bubble_id': key.split(':')[2],
                 }
+                if bubble_data.get('createdAt') is not None:
+                    msg['timestamp'] = bubble_data['createdAt']
 
                 if bubble_type == 1:
-                    if 'selections' in bubble_data:
-                        ctx = []
-                        for sel in bubble_data.get('selections', []):
-                            if 'uri' in sel and 'fsPath' in sel.get('uri', {}):
-                                ctx.append({
-                                    'file': sel['uri']['fsPath'],
-                                    'code': sel.get('text', sel.get('rawText', '')),
-                                    'range': sel.get('range')
-                                })
-                        if ctx:
-                            msg['code_context'] = ctx
+                    sels = bubble_data.get('selections') or (
+                        (bubble_data.get('context') or {}).get('selections')
+                    )
+                    ctx = _extract_code_context(sels)
+                    if ctx:
+                        msg['code_context'] = ctx
 
-                elif bubble_type == 2:
+                elif bubble_type == 2 or is_system_bubble:
                     msg = {
-                        'role': 'assistant',
+                        'role': role,
                         'content': text,
-                        'bubble_id': key.split(':')[2]
+                        'bubble_id': key.split(':')[2],
                     }
+                    if bubble_data.get('createdAt') is not None:
+                        msg['timestamp'] = bubble_data['createdAt']
+                    _populate_assistant_bubble_fields(msg, bubble_data)
 
-                    # Extract model name if available
-                    if 'modelId' in bubble_data:
-                        msg['model'] = bubble_data['modelId']
-                    elif 'model' in bubble_data:
-                        msg['model'] = bubble_data['model']
-                    elif 'modelName' in bubble_data:
-                        msg['model'] = bubble_data['modelName']
-
-                    if 'codeBlocks' in bubble_data and bubble_data['codeBlocks']:
-                        msg['code_blocks'] = bubble_data['codeBlocks']
-
-                    if 'suggestedCodeBlocks' in bubble_data and bubble_data['suggestedCodeBlocks']:
-                        msg['suggested_code_blocks'] = bubble_data['suggestedCodeBlocks']
-
-                    if 'diffHistories' in bubble_data and bubble_data['diffHistories']:
-                        msg['diff_histories'] = bubble_data['diffHistories']
-
-                    if 'toolResults' in bubble_data and bubble_data['toolResults']:
-                        msg['tool_results'] = bubble_data['toolResults']
+                if bubble_data.get('usageData'):
+                    msg['usage_data'] = bubble_data['usageData']
+                if bubble_data.get('subagent') is not None:
+                    msg['subagent'] = bubble_data['subagent']
+                if bubble_data.get('isAgentic') is not None:
+                    msg['is_agentic'] = bubble_data['isAgentic']
 
                 bubbles.append(msg)
 
             except json.JSONDecodeError:
                 continue
 
-    except Exception as e:
+    except Exception:
         pass
 
     return bubbles
 
-def extract_global_composers(global_db_path):
+
+def extract_global_composers(global_db_path, db_records=None):
     """Extract global composer data (both inline and separate storage)"""
     conversations = []
 
@@ -392,6 +494,7 @@ def extract_global_composers(global_db_path):
         cursor.execute("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%'")
         results = cursor.fetchall()
 
+        composer_metas = []
         for key, value in results:
             if not value:
                 continue
@@ -407,7 +510,6 @@ def extract_global_composers(global_db_path):
                 inline_conversation = data.get('conversation', [])
 
                 if inline_conversation and len(inline_conversation) > 0:
-                    # INLINE STORAGE
                     for bubble in inline_conversation:
                         bubble_type = bubble.get('type')
                         text = bubble.get('text', '')
@@ -415,19 +517,16 @@ def extract_global_composers(global_db_path):
                         if bubble_type == 1:
                             msg = {
                                 'role': 'user',
-                                'content': text
+                                'content': text,
                             }
+                            if bubble.get('createdAt') is not None:
+                                msg['timestamp'] = bubble['createdAt']
 
                             context = bubble.get('context', {})
-                            if context and 'selections' in context:
-                                ctx = []
-                                for sel in context['selections']:
-                                    if 'uri' in sel and 'fsPath' in sel['uri']:
-                                        ctx.append({
-                                            'file': sel['uri']['fsPath'],
-                                            'code': sel.get('text', sel.get('rawText', '')),
-                                            'range': sel.get('range')
-                                        })
+                            if isinstance(context, dict):
+                                ctx = _extract_code_context(
+                                    context.get('selections') or context.get('fileSelections')
+                                )
                                 if ctx:
                                     msg['code_context'] = ctx
                                     code_contexts.extend(ctx)
@@ -437,31 +536,16 @@ def extract_global_composers(global_db_path):
                         elif bubble_type == 2:
                             msg = {
                                 'role': 'assistant',
-                                'content': text
+                                'content': text,
                             }
-
-                            # Extract model name if available
-                            if 'modelId' in bubble:
-                                msg['model'] = bubble['modelId']
-                            elif 'model' in bubble:
-                                msg['model'] = bubble['model']
-                            elif 'modelName' in bubble:
-                                msg['model'] = bubble['modelName']
-
-                            if 'codeBlocks' in bubble and bubble['codeBlocks']:
-                                msg['code_blocks'] = bubble['codeBlocks']
-
-                            if 'suggestedCodeBlocks' in bubble and bubble['suggestedCodeBlocks']:
-                                msg['suggested_code_blocks'] = bubble['suggestedCodeBlocks']
-                                diffs.extend(bubble['suggestedCodeBlocks'])
-
-                            if 'diffHistories' in bubble and bubble['diffHistories']:
-                                msg['diff_histories'] = bubble['diffHistories']
-                                diffs.extend(bubble['diffHistories'])
+                            _populate_assistant_bubble_fields(msg, bubble)
+                            if msg.get('suggested_code_blocks'):
+                                diffs.extend(msg['suggested_code_blocks'])
+                            if msg.get('diff_histories'):
+                                diffs.extend(msg['diff_histories'])
 
                             messages.append(msg)
                 else:
-                    # SEPARATE STORAGE
                     messages = extract_bubbles_for_composer(cursor, composer_id)
 
                     for msg in messages:
@@ -472,15 +556,18 @@ def extract_global_composers(global_db_path):
                         if 'diff_histories' in msg:
                             diffs.extend(msg['diff_histories'])
 
+                extra_meta = {k: v for k, v in data.items() if k != 'conversation'}
+                if extra_meta:
+                    composer_metas.append(extra_meta)
+
                 if messages:
-                    # Get model from modelConfig
-                    model = data.get('modelConfig', {}).get('modelName')
-                    
-                    # Add model to all assistant messages
+                    model = (data.get('modelConfig') or {}).get('modelName')
+
                     for msg in messages:
                         if isinstance(msg, dict) and msg.get('role') == 'assistant':
-                            msg['model'] = model
-                    
+                            if model and not msg.get('model'):
+                                msg['model'] = model
+
                     conversations.append({
                         'messages': messages,
                         'source': 'cursor-global-composer',
@@ -493,11 +580,18 @@ def extract_global_composers(global_db_path):
                         'model': model,
                         'has_code_context': len(code_contexts) > 0,
                         'has_diffs': len(diffs) > 0,
-                        'storage_type': 'inline' if inline_conversation else 'separate'
+                        'storage_type': 'inline' if inline_conversation else 'separate',
                     })
 
-            except (json.JSONDecodeError, KeyError) as e:
+            except (json.JSONDecodeError, KeyError):
                 continue
+
+        if db_records is not None and composer_metas:
+            db_records.append({
+                'db_path': str(global_db_path),
+                'source': 'cursor-global-composer',
+                'composers': composer_metas,
+            })
 
         conn.close()
     except Exception as e:
@@ -505,10 +599,12 @@ def extract_global_composers(global_db_path):
 
     return conversations
 
+
 def main():
-    print("="*80)
+    export_dir = parse_export_dir_arg('cursor')
+    print("=" * 80)
     print("CURSOR ULTIMATE EXTRACTION - ALL VERSIONS (v0.2 - v2.0+)")
-    print("="*80)
+    print("=" * 80)
     print()
 
     installations = find_cursor_installations()
@@ -524,11 +620,11 @@ def main():
 
     all_conversations = []
     stats = defaultdict(int)
+    db_records = []
 
     for installation in installations:
         print(f"📂 Processing: {installation}")
 
-        # Extract from ALL workspace databases
         workspace_storage = installation / 'User/workspaceStorage'
         if workspace_storage.exists():
             aiservice_count = 0
@@ -539,18 +635,21 @@ def main():
                 if workspace.is_dir() and workspace.name != 'ext-dev':
                     db_file = workspace / 'state.vscdb'
                     if db_file.exists():
-                        # Extract aiService (old format)
-                        convs = extract_aiservice_conversations(db_file, workspace.name)
+                        convs = extract_aiservice_conversations(
+                            db_file, workspace.name, db_records=db_records
+                        )
                         all_conversations.extend(convs)
                         aiservice_count += len(convs)
 
-                        # Extract workspace composers
-                        convs = extract_workspace_composers(db_file, workspace.name)
+                        convs = extract_workspace_composers(
+                            db_file, workspace.name, db_records=db_records
+                        )
                         all_conversations.extend(convs)
                         workspace_composer_count += len(convs)
 
-                        # Extract Chat mode
-                        convs = extract_chat_mode(db_file, workspace.name)
+                        convs = extract_chat_mode(
+                            db_file, workspace.name, db_records=db_records
+                        )
                         all_conversations.extend(convs)
                         chat_count += len(convs)
 
@@ -561,10 +660,9 @@ def main():
             stats['workspace_composer'] += workspace_composer_count
             stats['chat'] += chat_count
 
-        # Extract global composers
         global_storage = installation / 'User/globalStorage/state.vscdb'
         if global_storage.exists():
-            convs = extract_global_composers(global_storage)
+            convs = extract_global_composers(global_storage, db_records=db_records)
             all_conversations.extend(convs)
 
             inline_count = sum(1 for c in convs if c.get('storage_type') == 'inline')
@@ -576,12 +674,12 @@ def main():
 
             stats['global_composer'] += len(convs)
         else:
-            print(f"   ⚠️  No global storage found")
+            print("   ⚠️  No global storage found")
 
     print()
-    print("="*80)
+    print("=" * 80)
     print("ULTIMATE EXTRACTION COMPLETE")
-    print("="*80)
+    print("=" * 80)
     print(f"Total conversations: {len(all_conversations):,}")
     print(f"  aiService (v0.2-v0.43): {stats['aiservice']:,}")
     print(f"  Workspace composers (v0.43-v1.x): {stats['workspace_composer']:,}")
@@ -592,12 +690,13 @@ def main():
         print("No conversations found!")
         return
 
-    # Statistics
     total_messages = sum(len(c['messages']) for c in all_conversations)
     with_code = sum(1 for c in all_conversations if c.get('has_code_context'))
     with_diffs = sum(1 for c in all_conversations if c.get('has_diffs'))
-    complete = sum(1 for c in all_conversations
-                   if any(m['role'] == 'assistant' for m in c['messages']))
+    complete = sum(
+        1 for c in all_conversations
+        if any(m['role'] == 'assistant' for m in c['messages'])
+    )
 
     print(f"\nComplete conversations: {complete:,}")
     print(f"Total messages: {total_messages:,}")
@@ -605,21 +704,22 @@ def main():
     print(f"With diffs: {with_diffs:,}")
     print()
 
-    # Save to organized JSONL
-    output_dir = Path('extracted_data')
-    output_dir.mkdir(exist_ok=True)
+    run_dir, chats_dir, written = write_chat_exports(
+        all_conversations,
+        'cursor',
+        export_dir=export_dir,
+        db_metadata={'source': 'cursor', 'databases': db_records} if db_records else None,
+    )
 
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    output_file = output_dir / f'cursor_ultimate_{timestamp}.jsonl'
+    total_bytes = sum(cf.stat().st_size + mf.stat().st_size for _, cf, mf in written)
+    print(f"✅ Saved {len(written)} chat(s) to: {chats_dir}")
+    print(f"   Size: {total_bytes / 1024 / 1024:.2f} MB")
+    print("   Format: per-chat JSON + metadata.json")
 
-    with open(output_file, 'w') as f:
-        for conv in all_conversations:
-            f.write(json.dumps(conv, ensure_ascii=False) + '\n')
+    if db_records:
+        print(f"   DB metadata: {run_dir / 'db_metadata.json'}")
 
-    file_size = output_file.stat().st_size / 1024 / 1024
-    print(f"✅ Saved to: {output_file}")
-    print(f"   Size: {file_size:.2f} MB")
-    print(f"   Format: JSONL (one conversation per line)")
 
 if __name__ == '__main__':
+    ensure_unicode_stdio()
     main()

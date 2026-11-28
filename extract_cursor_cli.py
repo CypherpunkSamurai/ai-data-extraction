@@ -17,6 +17,12 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
+from extraction_helpers import (
+    ensure_unicode_stdio,
+    parse_export_dir_arg,
+    write_chat_exports,
+)
+
 
 def find_chat_roots():
     """cursor-agent stores CLI chats under ~/.cursor/chats on every platform."""
@@ -51,7 +57,6 @@ def resolve_messages(conn, root_id):
         if not row:
             return
         data = row[0]
-        # Try JSON message blob first
         try:
             obj = json.loads(data)
             if isinstance(obj, dict) and 'role' in obj:
@@ -59,7 +64,6 @@ def resolve_messages(conn, root_id):
                 return
         except (ValueError, UnicodeDecodeError):
             pass
-        # Otherwise treat as a tree node: recurse into referenced children
         for ref in parse_ref_list(data):
             walk(ref)
 
@@ -86,9 +90,10 @@ def has_code(messages):
     return False
 
 
-def extract_store(db_path, chat_id):
+def extract_store(db_path, chat_id, db_records=None):
+    db_path = Path(db_path)
     try:
-        conn = sqlite3.connect(Path(db_path).resolve().as_uri() + '?mode=ro', uri=True)
+        conn = sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True)
     except sqlite3.Error:
         return None
     try:
@@ -99,7 +104,13 @@ def extract_store(db_path, chat_id):
         messages = resolve_messages(conn, root_id)
         if not messages:
             return None
-        return {
+        if db_records is not None and meta:
+            db_records.append({
+                'db_path': str(db_path),
+                'chat_id': chat_id,
+                'meta': meta,
+            })
+        conv = {
             'messages': messages,
             'source': 'cursor-agent-cli',
             'chat_id': chat_id,
@@ -108,14 +119,23 @@ def extract_store(db_path, chat_id):
             'mode': meta.get('mode'),
             'created_at': meta.get('createdAt'),
             'has_code_context': has_code(messages),
-            'has_diffs': any('diff' in json.dumps(m.get('content', ''))
-                             for m in messages),
+            'has_diffs': any(
+                'diff' in json.dumps(m.get('content', '')) for m in messages
+            ),
         }
+        extra_meta = {
+            k: v for k, v in meta.items()
+            if k not in ('agentId', 'name', 'mode', 'createdAt')
+        }
+        if extra_meta:
+            conv['store_metadata'] = extra_meta
+        return conv
     finally:
         conn.close()
 
 
 def main():
+    export_dir = parse_export_dir_arg('cursor_cli')
     print('=' * 80)
     print('CURSOR-AGENT CLI EXTRACTION (~/.cursor/chats)')
     print('=' * 80)
@@ -126,12 +146,13 @@ def main():
         return
 
     all_convs = []
+    db_records = []
     for root in roots:
         dbs = sorted(root.glob('*/*/store.db'))
         print(f'Scanning {root}: {len(dbs)} store.db files')
         for db in dbs:
             chat_id = db.parent.parent.name
-            conv = extract_store(db, chat_id)
+            conv = extract_store(db, chat_id, db_records=db_records)
             if conv:
                 all_convs.append(conv)
 
@@ -144,26 +165,34 @@ def main():
         for m in c['messages']:
             roles[m.get('role', '?')] += 1
     total_msgs = sum(len(c['messages']) for c in all_convs)
-    complete = sum(1 for c in all_convs
-                   if any(m.get('role') == 'assistant' for m in c['messages']))
+    complete = sum(
+        1 for c in all_convs
+        if any(m.get('role') == 'assistant' for m in c['messages'])
+    )
 
     print()
     print(f'Total conversations: {len(all_convs):,}')
     print(f'Complete (has assistant): {complete:,}')
     print(f'Total messages: {total_msgs:,}')
     print(f'By role: {dict(roles)}')
-    print(f'With code/tool context: {sum(1 for c in all_convs if c["has_code_context"]):,}')
+    print(
+        f'With code/tool context: '
+        f'{sum(1 for c in all_convs if c["has_code_context"]):,}'
+    )
 
-    out_dir = Path('extracted_data')
-    out_dir.mkdir(exist_ok=True)
-    ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-    out_file = out_dir / f'cursor_cli_{ts}.jsonl'
-    with open(out_file, 'w') as f:
-        for c in all_convs:
-            f.write(json.dumps(c, ensure_ascii=False) + '\n')
-    size = out_file.stat().st_size / 1024 / 1024
-    print(f'\nSaved: {out_file} ({size:.2f} MB)')
+    run_dir, chats_dir, written = write_chat_exports(
+        all_convs,
+        'cursor_cli',
+        export_dir=export_dir,
+        db_metadata={'source': 'cursor-agent-cli', 'databases': db_records} if db_records else None,
+    )
+    total_bytes = sum(cf.stat().st_size + mf.stat().st_size for _, cf, mf in written)
+    print(f'\nSaved {len(written)} chat(s) to: {chats_dir} ({total_bytes / 1024 / 1024:.2f} MB)')
+
+    if db_records:
+        print(f'DB metadata: {run_dir / "db_metadata.json"}')
 
 
 if __name__ == '__main__':
+    ensure_unicode_stdio()
     main()

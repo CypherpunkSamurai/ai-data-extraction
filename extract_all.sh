@@ -1,13 +1,34 @@
 #!/bin/bash
 # Extract from ALL AI coding assistants at once
 
+EXPORT_ROOT="${PWD}/export"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --export_dir|--export-dir)
+            if [ -n "$2" ]; then
+                EXPORT_ROOT="$2"
+                shift 2
+            else
+                shift
+            fi
+            ;;
+        --export_dir=*|--export-dir=*)
+            EXPORT_ROOT="${1#*=}"
+            shift
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+
 echo "================================================================================"
 echo "AI CODING ASSISTANT DATA EXTRACTION - ALL TOOLS"
 echo "================================================================================"
 echo ""
 
 # Create output directory
-mkdir -p extracted_data
+mkdir -p "$EXPORT_ROOT"
 
 # Track what we found
 declare -a found_tools=()
@@ -15,7 +36,8 @@ declare -a not_found=()
 
 # Extract from each tool
 echo "🔍 Extracting from Claude Code..."
-if python3 extract_claude_code.py 2>&1 | tee extracted_data/claude_extraction.log | grep -q "Total conversations: [1-9]"; then
+mkdir -p "$EXPORT_ROOT/claude_code"
+if python3 extract_claude_code.py --export_dir "$EXPORT_ROOT/claude_code" 2>&1 | tee "$EXPORT_ROOT/claude_code/extraction.log" | grep -q "Total conversations: [1-9]"; then
     found_tools+=("Claude Code")
 else
     not_found+=("Claude Code")
@@ -23,7 +45,8 @@ fi
 echo ""
 
 echo "🔍 Extracting from Cursor..."
-if python3 extract_cursor.py 2>&1 | tee extracted_data/cursor_extraction.log | grep -q "Total conversations: [1-9]"; then
+mkdir -p "$EXPORT_ROOT/cursor"
+if python3 extract_cursor.py --export_dir "$EXPORT_ROOT/cursor" 2>&1 | tee "$EXPORT_ROOT/cursor/extraction.log" | grep -q "Total conversations: [1-9]"; then
     found_tools+=("Cursor")
 else
     not_found+=("Cursor")
@@ -31,7 +54,8 @@ fi
 echo ""
 
 echo "🔍 Extracting from Cursor CLI (cursor-agent)..."
-if python3 extract_cursor_cli.py 2>&1 | tee extracted_data/cursor_cli_extraction.log | grep -q "Total conversations: [1-9]"; then
+mkdir -p "$EXPORT_ROOT/cursor_cli"
+if python3 extract_cursor_cli.py --export_dir "$EXPORT_ROOT/cursor_cli" 2>&1 | tee "$EXPORT_ROOT/cursor_cli/extraction.log" | grep -q "Total conversations: [1-9]"; then
     found_tools+=("Cursor CLI")
 else
     not_found+=("Cursor CLI")
@@ -39,7 +63,8 @@ fi
 echo ""
 
 echo "🔍 Extracting from Codex..."
-if python3 extract_codex.py 2>&1 | tee extracted_data/codex_extraction.log | grep -q "Total conversations: [1-9]"; then
+mkdir -p "$EXPORT_ROOT/codex"
+if python3 extract_codex.py --export_dir "$EXPORT_ROOT/codex" 2>&1 | tee "$EXPORT_ROOT/codex/extraction.log" | grep -q "Total conversations: [1-9]"; then
     found_tools+=("Codex")
 else
     not_found+=("Codex")
@@ -47,7 +72,8 @@ fi
 echo ""
 
 echo "🔍 Extracting from Trae..."
-if python3 extract_trae.py 2>&1 | tee extracted_data/trae_extraction.log | grep -q "Total conversations: [1-9]"; then
+mkdir -p "$EXPORT_ROOT/trae"
+if python3 extract_trae.py --export_dir "$EXPORT_ROOT/trae" 2>&1 | tee "$EXPORT_ROOT/trae/extraction.log" | grep -q "Total conversations: [1-9]"; then
     found_tools+=("Trae")
 else
     not_found+=("Trae")
@@ -55,7 +81,8 @@ fi
 echo ""
 
 echo "🔍 Extracting from Windsurf..."
-if python3 extract_windsurf.py 2>&1 | tee extracted_data/windsurf_extraction.log | grep -q "Total conversations: [1-9]"; then
+mkdir -p "$EXPORT_ROOT/windsurf"
+if python3 extract_windsurf.py --export_dir "$EXPORT_ROOT/windsurf" 2>&1 | tee "$EXPORT_ROOT/windsurf/extraction.log" | grep -q "Total conversations: [1-9]"; then
     found_tools+=("Windsurf")
 else
     not_found+=("Windsurf")
@@ -63,7 +90,8 @@ fi
 echo ""
 
 echo "🔍 Extracting from Continue..."
-if python3 extract_continue.py 2>&1 | tee extracted_data/continue_extraction.log | grep -q "Found [1-9]"; then
+mkdir -p "$EXPORT_ROOT/continue"
+if python3 extract_continue.py --export_dir "$EXPORT_ROOT/continue" 2>&1 | tee "$EXPORT_ROOT/continue/extraction.log" | grep -q "Found [1-9]"; then
     found_tools+=("Continue")
 else
     not_found+=("Continue")
@@ -71,7 +99,8 @@ fi
 echo ""
 
 echo "🔍 Extracting from Gemini CLI..."
-if python3 extract_gemini.py 2>&1 | tee extracted_data/gemini_extraction.log | grep -q "Total conversations: [1-9]"; then
+mkdir -p "$EXPORT_ROOT/gemini"
+if python3 extract_gemini.py --export_dir "$EXPORT_ROOT/gemini" 2>&1 | tee "$EXPORT_ROOT/gemini/extraction.log" | grep -q "Total conversations: [1-9]"; then
     found_tools+=("Gemini CLI")
 else
     not_found+=("Gemini CLI")
@@ -79,7 +108,8 @@ fi
 echo ""
 
 echo "🔍 Extracting from OpenCode..."
-if python3 extract_opencode.py 2>&1 | tee extracted_data/opencode_extraction.log | grep -q "Total conversations extracted: [1-9]"; then
+mkdir -p "$EXPORT_ROOT/opencode"
+if python3 extract_opencode.py --export_dir "$EXPORT_ROOT/opencode" 2>&1 | tee "$EXPORT_ROOT/opencode/extraction.log" | grep -q "Total conversations extracted: [1-9]"; then
     found_tools+=("OpenCode")
 else
     not_found+=("OpenCode")
@@ -87,9 +117,11 @@ fi
 echo ""
 
 # Pi and OMP share an ancestry-aware parser; Droid has its own session format.
-for tool in pi omp droid; do
+# Antigravity, Cline, Freebuff and Qwen each have their own source layout.
+for tool in pi omp droid antigravity cline freebuff qwen deepseekharness kilocode; do
     echo "🔍 Extracting from $tool..."
-    if python3 "extract_$tool.py" 2>&1 | tee "extracted_data/${tool}_extraction.log" | grep -q "Total conversations: [1-9]"; then
+    mkdir -p "$EXPORT_ROOT/$tool"
+    if python3 "extract_$tool.py" --export_dir "$EXPORT_ROOT/$tool" 2>&1 | tee "$EXPORT_ROOT/$tool/extraction.log" | grep -q "Total conversations: [1-9]"; then
         found_tools+=("$tool")
     else
         not_found+=("$tool")
@@ -118,27 +150,22 @@ if [ ${#not_found[@]} -gt 0 ]; then
     echo ""
 fi
 
-# Count total conversations
-total_lines=$(cat extracted_data/*.jsonl 2>/dev/null | wc -l | tr -d ' ')
+# Count total conversations (per-chat JSON files excluding *.metadata.json)
+total_chats=$(find "$EXPORT_ROOT" -type f -path '*/chats/*.json' ! -name '*.metadata.json' 2>/dev/null | wc -l | tr -d ' ')
 
-echo "📊 Total conversations extracted: $total_lines"
+echo "📊 Total chats extracted: $total_chats"
 echo ""
 
-# Show file sizes
-echo "📁 Output files:"
-ls -lh extracted_data/*.jsonl 2>/dev/null | awk '{print "   " $9 " (" $5 ")"}'
+# Show output directories
+echo "📁 Output folders:"
+for dir in "$EXPORT_ROOT"/*/; do
+    [ -d "$dir" ] || continue
+    chat_count=$(find "$dir" -type f -path '*/chats/*.json' ! -name '*.metadata.json' 2>/dev/null | wc -l | tr -d ' ')
+    [ "$chat_count" -gt 0 ] || continue
+    dir_size=$(du -sh "$dir" 2>/dev/null | awk '{print $1}')
+    echo "   $dir ($chat_count chats, $dir_size)"
+done
 echo ""
-
-# Create combined file
-combined_file="extracted_data/ALL_CONVERSATIONS_$(date +%Y%m%d_%H%M%S).jsonl"
-cat extracted_data/*.jsonl 2>/dev/null | grep -v "extraction.log" > "$combined_file"
-
-if [ -f "$combined_file" ]; then
-    combined_size=$(ls -lh "$combined_file" | awk '{print $5}')
-    echo "✅ Combined file created:"
-    echo "   $combined_file ($combined_size)"
-    echo ""
-fi
 
 echo "================================================================================"
 echo "COMPLETE!"

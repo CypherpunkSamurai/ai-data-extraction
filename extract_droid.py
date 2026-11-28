@@ -5,10 +5,17 @@ Includes: messages, tool use/results, thinking blocks, todo snapshots,
 compaction summaries, and per-session settings metadata.
 """
 
+import io
 import json
 import re
 from pathlib import Path
-from datetime import datetime
+
+from extraction_helpers import (
+    ensure_unicode_stdio,
+    parse_export_dir_arg,
+    read_text_lossless,
+    write_chat_exports,
+)
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
@@ -26,10 +33,10 @@ def extract_text_content(content):
     if isinstance(content, dict):
         if content.get("text"):
             return strip_ansi(content["text"])
-        return ""
+        return strip_ansi(json.dumps(content, ensure_ascii=False))
 
     if not isinstance(content, list):
-        return ""
+        return "" if content is None else strip_ansi(str(content))
 
     parts = []
     for item in content:
@@ -37,6 +44,8 @@ def extract_text_content(content):
             parts.append(strip_ansi(item))
         elif isinstance(item, dict) and item.get("type") == "text" and item.get("text"):
             parts.append(strip_ansi(item["text"]))
+        elif isinstance(item, dict):
+            parts.append(strip_ansi(json.dumps(item, ensure_ascii=False)))
 
     return "\n".join(parts)
 
@@ -53,9 +62,8 @@ def load_settings(settings_file):
         return None
 
     try:
-        with open(settings_file, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else None
+        data = json.loads(read_text_lossless(settings_file))
+        return data if isinstance(data, dict) else None
     except Exception:
         return None
 
@@ -74,9 +82,14 @@ def normalize_droid_message(entry):
     thinking_parts = []
     tool_uses = []
     tool_results = []
+    other_items = []
 
     for item in content_items:
         if not isinstance(item, dict):
+            if isinstance(item, str):
+                text_parts.append(strip_ansi(item))
+            else:
+                other_items.append(item)
             continue
 
         item_type = item.get("type")
@@ -91,10 +104,17 @@ def normalize_droid_message(entry):
                 "input": item.get("input"),
             })
         elif item_type == "tool_result":
-            tool_results.append({
+            tr = {
                 "tool_use_id": item.get("tool_use_id"),
                 "content": extract_text_content(item.get("content")),
-            })
+            }
+            if item.get("is_error") is not None:
+                tr["is_error"] = bool(item.get("is_error"))
+            if isinstance(item.get("content"), (dict, list)):
+                tr["raw_content"] = item.get("content")
+            tool_results.append(tr)
+        else:
+            other_items.append(item)
 
     normalized = {
         "role": role,
@@ -103,6 +123,12 @@ def normalize_droid_message(entry):
         "message_id": entry.get("id"),
         "parent_id": entry.get("parentId"),
     }
+
+    if message.get("model"):
+        normalized["model"] = message["model"]
+
+    if message.get("usage"):
+        normalized["usage"] = message["usage"]
 
     if message.get("visibility"):
         normalized["visibility"] = message.get("visibility")
@@ -121,6 +147,9 @@ def normalize_droid_message(entry):
 
     if tool_results:
         normalized["tool_results"] = tool_results
+
+    if other_items:
+        normalized["other_items"] = other_items
 
     return normalized
 
@@ -142,6 +171,7 @@ def extract_droid_sessions():
             messages = []
             todo_states = []
             compaction_states = []
+            extra_events = []
             session_title = None
             session_display_title = None
             session_owner = None
@@ -153,7 +183,7 @@ def extract_droid_sessions():
             calling_tool_use_id = None
             is_manual_title = None
 
-            with open(jsonl_file, "r", encoding="utf-8") as f:
+            with io.StringIO(read_text_lossless(jsonl_file)) as f:
                 for line in f:
                     if not line.strip():
                         continue
@@ -182,7 +212,9 @@ def extract_droid_sessions():
 
                     elif entry_type == "message":
                         normalized = normalize_droid_message(obj)
-                        if normalized.get("content") or normalized.get("thinking") or normalized.get("tool_uses") or normalized.get("tool_results"):
+                        if (normalized.get("content") or normalized.get("thinking")
+                                or normalized.get("tool_uses") or normalized.get("tool_results")
+                                or normalized.get("other_items")):
                             messages.append(normalized)
 
                     elif entry_type == "todo_state":
@@ -198,7 +230,10 @@ def extract_droid_sessions():
                             "summary_text": obj.get("summaryText"),
                         })
 
-            if not messages:
+                    else:
+                        extra_events.append(obj)
+
+            if not messages and not extra_events:
                 continue
 
             conversation = {
@@ -208,6 +243,12 @@ def extract_droid_sessions():
                 "project_path": session_cwd,
                 "source_file": str(jsonl_file),
             }
+
+            if settings and settings.get("model"):
+                conversation["model"] = settings["model"]
+
+            if calling_session_id:
+                conversation["subagent"] = True
 
             if session_title:
                 conversation["session_title"] = session_title
@@ -241,6 +282,9 @@ def extract_droid_sessions():
 
             if compaction_states:
                 conversation["compaction_states"] = compaction_states
+
+            if extra_events:
+                conversation["events"] = extra_events
 
             if settings:
                 conversation["settings"] = settings
@@ -281,6 +325,7 @@ def extract_droid_sessions():
 
 
 def main():
+    export_dir = parse_export_dir_arg("droid")
     print("=" * 80)
     print("DROID CLI SESSION EXTRACTION")
     print("=" * 80)
@@ -324,21 +369,16 @@ def main():
     print(f"With settings metadata: {with_settings:,}")
     print()
 
-    output_dir = Path("extracted_data")
-    output_dir.mkdir(exist_ok=True)
+    run_dir, chats_dir, written = write_chat_exports(
+        conversations, "droid", export_dir=export_dir
+    )
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_file = output_dir / f"droid_conversations_{timestamp}.jsonl"
-
-    with open(output_file, "w", encoding="utf-8") as f:
-        for conv in conversations:
-            f.write(json.dumps(conv, ensure_ascii=False) + "\n")
-
-    file_size = output_file.stat().st_size / 1024 / 1024
-    print(f"✅ Saved to: {output_file}")
-    print(f"   Size: {file_size:.2f} MB")
-    print("   Format: JSONL (one session per line)")
+    total_bytes = sum(cf.stat().st_size + mf.stat().st_size for _, cf, mf in written)
+    print(f"✅ Saved {len(written)} chat(s) to: {chats_dir}")
+    print(f"   Size: {total_bytes / 1024 / 1024:.2f} MB")
+    print("   Format: per-chat JSON + metadata.json")
 
 
 if __name__ == "__main__":
+    ensure_unicode_stdio()
     main()

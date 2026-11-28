@@ -5,12 +5,20 @@ Includes: messages, code context, diffs, file references
 Auto-discovers Trae installations on the device
 """
 
+import io
 import json
+import os
+import platform
 import sqlite3
 from pathlib import Path
-from datetime import datetime
-import platform
-import os
+
+from extraction_helpers import (
+    ensure_unicode_stdio,
+    parse_export_dir_arg,
+    read_text_lossless,
+    write_chat_exports,
+)
+
 
 def find_trae_installations():
     """Find all Trae installation directories"""
@@ -18,27 +26,25 @@ def find_trae_installations():
     home = Path.home()
 
     locations = []
-
-    # Search patterns for Trae directories
     trae_patterns = ['trae', '.trae', 'Trae']
 
     if system == "Darwin":  # macOS
         base_dirs = [
             home / "Library/Application Support",
             home / ".config",
-            home
+            home,
         ]
     elif system == "Linux":
         base_dirs = [
             home / ".config",
             home / ".local/share",
-            home
+            home,
         ]
     elif system == "Windows":
         base_dirs = [
             Path(os.environ.get('APPDATA', home / 'AppData/Roaming')),
             Path(os.environ.get('LOCALAPPDATA', home / 'AppData/Local')),
-            home
+            home,
         ]
     else:
         base_dirs = [home / ".config", home]
@@ -54,14 +60,11 @@ def find_trae_installations():
 
     return list(set(locations))
 
-def extract_trae_data(installation):
+
+def extract_trae_data(installation, db_records=None):
     """Extract Trae conversations from various storage formats"""
     conversations = []
 
-    # Trae might use different storage formats
-    # Check for common patterns
-
-    # 1. Check for JSONL files in projects directory
     projects_dir = installation / 'projects'
     if projects_dir.exists():
         for project in projects_dir.iterdir():
@@ -70,16 +73,14 @@ def extract_trae_data(installation):
                     convs = extract_from_jsonl(jsonl_file, 'trae')
                     conversations.extend(convs)
 
-    # 2. Check for SQLite databases
     for db_file in installation.rglob('*.db'):
-        convs = extract_from_sqlite(db_file, 'trae')
+        convs = extract_from_sqlite(db_file, 'trae', db_records=db_records)
         conversations.extend(convs)
 
     for vscdb_file in installation.rglob('*.vscdb'):
-        convs = extract_from_sqlite(vscdb_file, 'trae')
+        convs = extract_from_sqlite(vscdb_file, 'trae', db_records=db_records)
         conversations.extend(convs)
 
-    # 3. Check for sessions directory
     sessions_dir = installation / 'sessions'
     if sessions_dir.exists():
         for jsonl_file in sessions_dir.rglob('*.jsonl'):
@@ -87,6 +88,7 @@ def extract_trae_data(installation):
             conversations.extend(convs)
 
     return conversations
+
 
 def extract_from_jsonl(jsonl_file, source):
     """Extract conversations from JSONL format"""
@@ -96,15 +98,16 @@ def extract_from_jsonl(jsonl_file, source):
         messages = []
         metadata = {}
 
-        with open(jsonl_file, 'r') as f:
+        with io.StringIO(read_text_lossless(jsonl_file)) as f:
             for line in f:
                 if not line.strip():
                     continue
 
                 try:
                     obj = json.loads(line)
+                    if not isinstance(obj, dict):
+                        continue
 
-                    # Handle different JSONL formats
                     msg_type = obj.get('type', obj.get('role'))
 
                     if msg_type in ['user', 'user_message']:
@@ -112,10 +115,9 @@ def extract_from_jsonl(jsonl_file, source):
                         msg = {
                             'role': 'user',
                             'content': content,
-                            'timestamp': obj.get('timestamp')
+                            'timestamp': obj.get('timestamp'),
                         }
 
-                        # Add context
                         if 'context' in obj:
                             msg['context'] = obj['context']
                         if 'files' in obj:
@@ -123,26 +125,34 @@ def extract_from_jsonl(jsonl_file, source):
 
                         messages.append(msg)
 
-                    elif msg_type in ['assistant', 'agent', 'agent_message']:
+                    elif msg_type in ['assistant', 'agent', 'agent_message', 'system', 'developer', 'tool', 'tool_result']:
+                        role_val = 'assistant' if msg_type in ('agent', 'agent_message') else msg_type
                         content = obj.get('message', obj.get('content', ''))
                         msg = {
-                            'role': 'assistant',
+                            'role': role_val,
                             'content': content,
-                            'timestamp': obj.get('timestamp')
+                            'timestamp': obj.get('timestamp'),
                         }
 
-                        # Add tool use / diffs
-                        if 'tool_use' in obj:
-                            msg['tool_use'] = obj['tool_use']
-                        if 'diffs' in obj:
-                            msg['diffs'] = obj['diffs']
-                        if 'edits' in obj:
-                            msg['edits'] = obj['edits']
+                        for opt_k in ('model', 'thinking', 'reasoning', 'tool_use',
+                                      'tool_calls', 'toolCalls', 'tool_results',
+                                      'toolResults', 'diffs', 'edits', 'subagent',
+                                      'tool_call_id', 'tool_name'):
+                            if opt_k in obj and obj[opt_k] is not None:
+                                msg[opt_k] = obj[opt_k]
 
                         messages.append(msg)
 
                     elif msg_type == 'metadata':
                         metadata.update(obj.get('data', {}))
+
+                    else:
+                        messages.append({
+                            'role': str(msg_type or 'unknown'),
+                            'content': obj.get('message', obj.get('content', '')),
+                            'timestamp': obj.get('timestamp'),
+                            'raw_event': obj,
+                        })
 
                 except json.JSONDecodeError:
                     continue
@@ -152,7 +162,7 @@ def extract_from_jsonl(jsonl_file, source):
                 'messages': messages,
                 'source': source,
                 'source_file': str(jsonl_file),
-                **metadata
+                **metadata,
             })
 
     except Exception as e:
@@ -160,22 +170,26 @@ def extract_from_jsonl(jsonl_file, source):
 
     return conversations
 
-def extract_from_sqlite(db_file, source):
+
+def extract_from_sqlite(db_file, source, db_records=None):
     """Extract conversations from SQLite database"""
     conversations = []
+    db_file = Path(db_file)
 
     try:
-        conn = sqlite3.connect(db_file)
+        conn = sqlite3.connect(db_file.resolve().as_uri() + '?mode=ro', uri=True)
         cursor = conn.cursor()
 
-        # Try common table/key patterns
         try:
             cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
             tables = [row[0] for row in cursor.fetchall()]
 
-            # Check for common patterns
+            matched_meta = []
             if 'ItemTable' in tables:
-                cursor.execute("SELECT key, value FROM ItemTable WHERE key LIKE '%chat%' OR key LIKE '%conversation%' OR key LIKE '%agent%'")
+                cursor.execute(
+                    "SELECT key, value FROM ItemTable "
+                    "WHERE key LIKE '%chat%' OR key LIKE '%conversation%' OR key LIKE '%agent%'"
+                )
                 results = cursor.fetchall()
 
                 for key, value in results:
@@ -187,18 +201,43 @@ def extract_from_sqlite(db_file, source):
                         conv = extract_conversation_from_data(data, source, str(db_file))
                         if conv:
                             conversations.append(conv)
-                    except:
+                            extra = {
+                                k: v for k, v in data.items()
+                                if k not in ('messages', 'conversation')
+                            }
+                            if extra:
+                                matched_meta.append({'key': key, 'metadata': extra})
+                        elif isinstance(data, dict) and data:
+                            matched_meta.append({'key': key, 'metadata': data})
+                    except Exception:
                         continue
 
-        except Exception as e:
+            workspace_json = db_file.parent / 'workspace.json'
+            ws_meta = None
+            if workspace_json.exists():
+                try:
+                    ws_meta = json.loads(read_text_lossless(workspace_json))
+                except (json.JSONDecodeError, OSError):
+                    ws_meta = None
+
+            if db_records is not None and (matched_meta or ws_meta):
+                entry = {'db_path': str(db_file), 'tables': tables}
+                if ws_meta:
+                    entry['workspace'] = ws_meta
+                if matched_meta:
+                    entry['items'] = matched_meta
+                db_records.append(entry)
+
+        except Exception:
             pass
 
         conn.close()
 
-    except Exception as e:
+    except Exception:
         pass
 
     return conversations
+
 
 def extract_conversation_from_data(data, source, source_file):
     """Extract conversation from data object"""
@@ -207,7 +246,6 @@ def extract_conversation_from_data(data, source, source_file):
 
     messages = []
 
-    # Try different formats
     if 'messages' in data:
         messages = data['messages']
     elif 'conversation' in data:
@@ -222,18 +260,19 @@ def extract_conversation_from_data(data, source, source_file):
             'messages': messages,
             'source': source,
             'source_file': source_file,
-            **{k: v for k, v in data.items() if k not in ['messages', 'conversation']}
+            **{k: v for k, v in data.items() if k not in ['messages', 'conversation']},
         }
 
     return None
 
+
 def main():
-    print("="*80)
+    export_dir = parse_export_dir_arg('trae')
+    print("=" * 80)
     print("TRAE COMPLETE DATA EXTRACTION (Chat + Agent)")
-    print("="*80)
+    print("=" * 80)
     print()
 
-    # Find all Trae installations
     print("🔍 Searching for Trae installations...")
     installations = find_trae_installations()
 
@@ -246,39 +285,41 @@ def main():
         print(f"   - {inst}")
     print()
 
-    # Extract from all installations
     all_conversations = []
     installation_stats = {}
+    db_records = []
 
     for installation in installations:
         print(f"📂 Processing: {installation}")
 
-        conversations = extract_trae_data(installation)
+        conversations = extract_trae_data(installation, db_records=db_records)
 
         if conversations:
             all_conversations.extend(conversations)
             installation_stats[str(installation)] = len(conversations)
             print(f"   ✅ {len(conversations)} conversations")
         else:
-            print(f"   ⚠️  No conversations found")
+            print("   ⚠️  No conversations found")
 
     print()
-    print("="*80)
+    print("=" * 80)
     print("EXTRACTION COMPLETE")
-    print("="*80)
+    print("=" * 80)
     print(f"Total conversations: {len(all_conversations):,}")
 
     if not all_conversations:
         print("No conversations found!")
         return
 
-    # Statistics
     total_messages = sum(len(c['messages']) for c in all_conversations)
-    with_tools = sum(1 for c in all_conversations
-                     if any('tool_use' in m or 'diffs' in m or 'edits' in m
-                           for m in c['messages']))
-    complete = sum(1 for c in all_conversations
-                   if any(m['role'] == 'assistant' for m in c['messages']))
+    with_tools = sum(
+        1 for c in all_conversations
+        if any('tool_use' in m or 'diffs' in m or 'edits' in m for m in c['messages'])
+    )
+    complete = sum(
+        1 for c in all_conversations
+        if any(m['role'] == 'assistant' for m in c['messages'])
+    )
 
     print(f"Complete conversations: {complete:,}")
     print(f"Total messages: {total_messages:,}")
@@ -290,21 +331,21 @@ def main():
         print(f"  {Path(inst).name:20} {count:5,} conversations")
     print()
 
-    # Save to organized JSONL
-    output_dir = Path('extracted_data')
-    output_dir.mkdir(exist_ok=True)
+    run_dir, chats_dir, written = write_chat_exports(
+        all_conversations,
+        'trae',
+        export_dir=export_dir,
+        db_metadata={'source': 'trae', 'databases': db_records} if db_records else None,
+    )
+    total_bytes = sum(cf.stat().st_size + mf.stat().st_size for _, cf, mf in written)
+    print(f"✅ Saved {len(written)} chat(s) to: {chats_dir}")
+    print(f"   Size: {total_bytes / 1024 / 1024:.2f} MB")
+    print("   Format: per-chat JSON + metadata.json")
 
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    output_file = output_dir / f'trae_conversations_{timestamp}.jsonl'
+    if db_records:
+        print(f"   DB metadata: {run_dir / 'db_metadata.json'}")
 
-    with open(output_file, 'w') as f:
-        for conv in all_conversations:
-            f.write(json.dumps(conv, ensure_ascii=False) + '\n')
-
-    file_size = output_file.stat().st_size / 1024 / 1024
-    print(f"✅ Saved to: {output_file}")
-    print(f"   Size: {file_size:.2f} MB")
-    print(f"   Format: JSONL (one conversation per line)")
 
 if __name__ == '__main__':
+    ensure_unicode_stdio()
     main()

@@ -24,19 +24,29 @@ The aggregate script includes all three. The parser consolidation carries the
 Pi/OMP work from PR #26, Joshua Warren's OMP coverage from #17 and Umang Bhalla's
 Droid contribution from #7, with regression fixes and attribution.
 
+Also included: Google Antigravity (live LanguageServer API plus protobuf
+summaries), Cline (JSON sessions and optional SQLite), Freebuff/manicode,
+Qwen Code CLI (legacy JSON and newer JSONL projects), and ChatGPT shared links.
+OMP also discovers the `kimchi` and `veyyon` forks alongside `~/.omp`.
+All extractors write the same native JSONL format as the original extractors —
+one conversation object per line with a `messages` array. They do not use the
+per-session "traces" or HTML layouts. When an extractor reads from a SQLite
+database with additional chat or workspace metadata, it writes a companion
+`<output>.metadata.json` file alongside the JSONL/JSON export.
+
 ## 📦 Included Scripts
 
 ### 1. `extract_claude_code.py`
 Extracts from Claude Code / Claude Desktop
 - **Searches**: `~/.claude`, `~/.claude-code`, `~/.claude-local`, `~/.claude-m2`, `~/.claude-zai`
 - **Formats**: JSONL session files
-- **Includes**: Messages, tool use, file contexts, diffs
+- **Includes**: Messages, thinking/reasoning blocks, tool use, tool results, file contexts, diffs
 
 ### 2. `extract_codex.py`
-Extracts from Codex (if installed)
-- **Searches**: `~/.codex`, `~/.codex-local`
-- **Formats**: Rollout JSONL files
-- **Includes**: User/agent messages, tool results, diffs
+Extracts from Codex (CLI + Desktop)
+- **Searches**: `~/.codex`, `~/.codex-local`, Desktop app data dirs, `sessions/`, `archived_sessions/`, `state_*.sqlite` thread index
+- **Formats**: Rollout JSONL files (`event_msg` + Responses-API `response_item` + `turn_context`/`token_count`) and SQLite thread metadata
+- **Includes**: User/agent messages, reasoning, tool calls/results, diffs, user reviews, thread metadata (with companion `.metadata.json`)
 
 ### 3. `extract_cursor.py`
 Extracts from Cursor (Chat + Composer + Agent) - ALL VERSIONS
@@ -78,31 +88,30 @@ Extracts from Continue AI Assistant
 ### 7. `extract_gemini.py`
 Extracts from Google Gemini CLI
 - **Searches**: `~/.gemini/tmp/[hash]/chats/`
-- **Formats**: JSON session files
+- **Formats**: Legacy JSON (`session-*.json`) and newer JSONL (`session-*.jsonl` with `$set` updates)
 - **Includes**:
-  - User/assistant messages
+  - User/assistant messages and tool calls
   - Thoughts (reasoning steps with timestamps)
-  - Token usage breakdown
-  - Model information
-  - Project hash and workspace linking
+  - Token usage breakdown and model information
+  - Project hash and session deduplication
 
 ### 8. `extract_opencode.py`
 Extracts from OpenCode (CLI + Desktop)
 - **Searches**: 
-  - CLI: `~/.local/share/opencode/` (Linux), `~/Library/Application Support/opencode` (macOS)
-  - Desktop: `~/.local/share/ai.opencode.app` (Linux), `~/Library/Application Support/ai.opencode.app` (macOS)
-- **Formats**: SQLite (`opencode.db`), JSON files (sessions/messages/parts), and Tauri .dat files (desktop)
+  - CLI: `~/.local/share/opencode/` (Linux), `~/Library/Application Support/opencode` (macOS), `%APPDATA%/opencode` (Windows)
+  - Desktop: `~/.local/share/ai.opencode.app` (Linux), `~/Library/Application Support/ai.opencode.app` (macOS), `%APPDATA%/ai.opencode.app` (Windows)
+- **Formats**: SQLite (`opencode.db`, `opencode-local.db`), JSON files (sessions/messages/parts), and Tauri .dat files (desktop)
+- **Flags**: `[PATH...]`, `--no-auto`, `--desktop DIR`, `--db FILE`, `--events`, `--raw-parts`
 - **Includes**:
-  - User/assistant messages with full conversation hierarchy
-  - Tool calls and tool results
-  - Code blocks and text content
+  - User/assistant messages with full conversation hierarchy and part metadata
+  - Tool calls (with `has_result` interruption flag) and tool results
+  - Code blocks, file/patch references, and reasoning
   - Token usage and cost tracking
   - Model and provider information
-  - Agent mode and session metadata
-  - Project directory and version info
+  - Project/workspace metadata (plus companion `.metadata.json` for SQLite DBs)
   - Parent/child session relationships
 - **Handles**:
-  - newer OpenCode CLI installs that store conversations in `opencode.db`
+  - newer OpenCode CLI installs that store conversations in `opencode.db` / `opencode-local.db`
   - legacy JSON storage layouts under `storage/message`, `storage/part`, and `storage/session`
   - sidecar metadata from `storage/session_diff`, `storage/directory-readme`, `storage/agent-usage-reminder`, and `storage/rules-injector`
 
@@ -118,6 +127,47 @@ extractor in `extract_cursor.py` does not cover)
   - Ordered messages reconstructed by DFS-walking refs from `latestRootBlobId`
   - System/user/assistant/tool turns with full content
   - Chat/agent ids, title, mode, created-at, code-context and diff flags
+
+### 10. `extract_antigravity.py`
+Extracts Google Antigravity (Gemini 3) conversations from the local language
+server and protobuf summary/brain artifacts.
+- **Searches**: `~/.gemini`, `~/.config/gemini`, `%LOCALAPPDATA%/gemini`, plus
+  Antigravity language-server binaries per OS
+- **Formats**: live LanguageServer API responses and protobuf records
+- **Includes**: steps, thinking, tool calls/results, diffs, model placeholders
+  resolved against the model catalog, workspace and git metadata
+- **Flags**: `--no-ls`, `--ls-binary PATH`, `--basic`
+
+### 11. `extract_cline.py`
+Extracts Cline sessions from JSON storage and optional SQLite.
+- **Searches**: `~/.cline`, `~/.cline/data`, `$XDG_DATA_HOME/cline`, `%APPDATA%/Cline`
+- **Formats**: `sessions/<id>/<id>.json`, `<id>.messages.json`, `data.db`
+- **Includes**: system prompt, thinking/reasoning, tool use and results, files,
+  images, token/cost aggregates, workspace metadata
+- **Flags**: `--no-auto`, `--sqlite` (SQLite is off by default)
+
+### 12. `extract_freebuff.py`
+Extracts Freebuff/manicode chats, blocks, subagents and tool events.
+- **Searches**: `~/.config/manicode`, `~/.manicode`, `%APPDATA%/manicode`
+- **Formats**: `projects/<project>/chats/<id>/chat-messages.json` and siblings
+- **Includes**: reasoning blocks, subagent conversations, interrupted tool
+  calls flagged `has_result: false`, attachments, run state
+- **Flags**: `--no-auto`, `--logs`, `--history`, `--raw-blocks`
+
+### 13. `extract_qwen.py`
+Extracts Qwen Code CLI sessions in both legacy JSON and newer JSONL layouts.
+- **Searches**: `~/.qwen`, `~/.config/qwen`, `%LOCALAPPDATA%/qwen`, `~`
+- **Formats**: `tmp/<hash>/chats/session-*.json`, `projects/<name>/chats/*.jsonl`
+- **Includes**: thoughts, token usage, tool calls with result flags, cwd and
+  git branch; deduplicates by session id, keeping the richest copy
+
+### 14. `extract_sharechat_chatgpt.py`
+Fetches a ChatGPT shared-link conversation and parses legacy JSON,
+`__NEXT_DATA__`, or React Flight payloads.
+- **Requires**: a share URL argument; optional `curl_cffi` for browser-like TLS
+- **Flags**: positional `url`, `-o/--output` (writes JSON + Markdown beside it)
+- **Note**: network-dependent, so it is intentionally not part of
+  `extract_all.sh`
 
 ## 🚀 Quick Start
 
@@ -158,29 +208,41 @@ python3 extract_opencode.py
 # Extract from Cursor CLI (cursor-agent)
 python3 extract_cursor_cli.py
 
+# Extract from Antigravity, Cline, Freebuff and Qwen Code
+python3 extract_antigravity.py
+python3 extract_cline.py
+python3 extract_freebuff.py
+python3 extract_qwen.py
+
+# Extract a ChatGPT shared conversation (needs the share URL)
+python3 extract_sharechat_chatgpt.py https://chatgpt.com/share/<id>
+
 # Extract from ALL tools at once
 ./extract_all.sh
 ```
 
 ### Output
 
-All scripts create an `extracted_data/` directory with timestamped JSONL files:
+All scripts write to `./export/<agent_id>/<readable_time>/chats/` (customizable via `--export_dir DIR`, where `<readable_time>` uses `YYYY-MM-DD_HH-MM-SS`) with one `<chat_id>.json` conversation file and companion `<chat_id>.metadata.json` file per chat (plus `<readable_time>/db_metadata.json` when extracting database-level metadata):
 
 ```
-extracted_data/
-├── claude_code_conversations_20250116_143022.jsonl
-├── cursor_complete_20250116_143045.jsonl
-├── gemini_conversations_20250116_143145.jsonl
-├── codex_conversations_20250116_143102.jsonl
-├── trae_conversations_20250116_143115.jsonl
-├── windsurf_conversations_20250116_143130.jsonl
-├── continue_conversations_20250116_143145.jsonl
-└── opencode_conversations_20250116_143200.jsonl
+export/
+├── claude_code/2025-01-16_14-30-22/chats/<chat_id>.json
+├── claude_code/2025-01-16_14-30-22/chats/<chat_id>.metadata.json
+├── cursor/2025-01-16_14-30-45/chats/<chat_id>.json
+├── cursor/2025-01-16_14-30-45/chats/<chat_id>.metadata.json
+├── cursor/2025-01-16_14-30-45/db_metadata.json
+├── gemini/2025-01-16_14-31-45/chats/<chat_id>.json
+├── codex/2025-01-16_14-31-02/chats/<chat_id>.json
+├── trae/2025-01-16_14-31-15/chats/<chat_id>.json
+├── windsurf/2025-01-16_14-31-30/chats/<chat_id>.json
+├── continue/2025-01-16_14-31-45/chats/<chat_id>.json
+└── opencode/2025-01-16_14-32-00/chats/<chat_id>.json
 ```
 
 ## 📊 Output Format
 
-Each conversation is a single JSON line in JSONL format:
+Each `<chat_id>.json` stores one full-fidelity conversation object:
 
 ```json
 {
