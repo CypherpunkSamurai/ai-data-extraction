@@ -22,6 +22,17 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# Git Bash on Windows commonly exposes only `python`, while Linux/macOS CI
+# exposes `python3`. Pick whichever interpreter is actually available.
+if command -v python3 >/dev/null 2>&1; then
+    PYTHON_BIN=python3
+elif command -v python >/dev/null 2>&1; then
+    PYTHON_BIN=python
+else
+    echo "ERROR: no Python interpreter found (tried python3 and python)" >&2
+    exit 1
+fi
+
 echo "================================================================================"
 echo "AI CODING ASSISTANT DATA EXTRACTION - ALL TOOLS"
 echo "================================================================================"
@@ -37,7 +48,7 @@ declare -a not_found=()
 # Extract from each tool
 echo "🔍 Extracting from Claude Code..."
 mkdir -p "$EXPORT_ROOT/claude_code"
-if python3 extract_claude_code.py --export_dir "$EXPORT_ROOT/claude_code" 2>&1 | tee "$EXPORT_ROOT/claude_code/extraction.log" | grep -q "Total conversations: [1-9]"; then
+if "$PYTHON_BIN" extract_claude_code.py --export_dir "$EXPORT_ROOT/claude_code" 2>&1 | tee "$EXPORT_ROOT/claude_code/extraction.log" | grep -q "Total conversations: [1-9]"; then
     found_tools+=("Claude Code")
 else
     not_found+=("Claude Code")
@@ -46,7 +57,7 @@ echo ""
 
 echo "🔍 Extracting from Cursor..."
 mkdir -p "$EXPORT_ROOT/cursor"
-if python3 extract_cursor.py --export_dir "$EXPORT_ROOT/cursor" 2>&1 | tee "$EXPORT_ROOT/cursor/extraction.log" | grep -q "Total conversations: [1-9]"; then
+if "$PYTHON_BIN" extract_cursor.py --export_dir "$EXPORT_ROOT/cursor" 2>&1 | tee "$EXPORT_ROOT/cursor/extraction.log" | grep -q "Total conversations: [1-9]"; then
     found_tools+=("Cursor")
 else
     not_found+=("Cursor")
@@ -55,7 +66,7 @@ echo ""
 
 echo "🔍 Extracting from Cursor CLI (cursor-agent)..."
 mkdir -p "$EXPORT_ROOT/cursor_cli"
-if python3 extract_cursor_cli.py --export_dir "$EXPORT_ROOT/cursor_cli" 2>&1 | tee "$EXPORT_ROOT/cursor_cli/extraction.log" | grep -q "Total conversations: [1-9]"; then
+if "$PYTHON_BIN" extract_cursor_cli.py --export_dir "$EXPORT_ROOT/cursor_cli" 2>&1 | tee "$EXPORT_ROOT/cursor_cli/extraction.log" | grep -q "Total conversations: [1-9]"; then
     found_tools+=("Cursor CLI")
 else
     not_found+=("Cursor CLI")
@@ -64,7 +75,7 @@ echo ""
 
 echo "🔍 Extracting from Codex..."
 mkdir -p "$EXPORT_ROOT/codex"
-if python3 extract_codex.py --export_dir "$EXPORT_ROOT/codex" 2>&1 | tee "$EXPORT_ROOT/codex/extraction.log" | grep -q "Total conversations: [1-9]"; then
+if "$PYTHON_BIN" extract_codex.py --export_dir "$EXPORT_ROOT/codex" 2>&1 | tee "$EXPORT_ROOT/codex/extraction.log" | grep -q "Total conversations: [1-9]"; then
     found_tools+=("Codex")
 else
     not_found+=("Codex")
@@ -73,7 +84,7 @@ echo ""
 
 echo "🔍 Extracting from Trae..."
 mkdir -p "$EXPORT_ROOT/trae"
-if python3 extract_trae.py --export_dir "$EXPORT_ROOT/trae" 2>&1 | tee "$EXPORT_ROOT/trae/extraction.log" | grep -q "Total conversations: [1-9]"; then
+if "$PYTHON_BIN" extract_trae.py --export_dir "$EXPORT_ROOT/trae" 2>&1 | tee "$EXPORT_ROOT/trae/extraction.log" | grep -q "Total conversations: [1-9]"; then
     found_tools+=("Trae")
 else
     not_found+=("Trae")
@@ -82,7 +93,7 @@ echo ""
 
 echo "🔍 Extracting from Windsurf..."
 mkdir -p "$EXPORT_ROOT/windsurf"
-if python3 extract_windsurf.py --export_dir "$EXPORT_ROOT/windsurf" 2>&1 | tee "$EXPORT_ROOT/windsurf/extraction.log" | grep -q "Total conversations: [1-9]"; then
+if "$PYTHON_BIN" extract_windsurf.py --export_dir "$EXPORT_ROOT/windsurf" 2>&1 | tee "$EXPORT_ROOT/windsurf/extraction.log" | grep -q "Total conversations: [1-9]"; then
     found_tools+=("Windsurf")
 else
     not_found+=("Windsurf")
@@ -91,7 +102,7 @@ echo ""
 
 echo "🔍 Extracting from Continue..."
 mkdir -p "$EXPORT_ROOT/continue"
-if python3 extract_continue.py --export_dir "$EXPORT_ROOT/continue" 2>&1 | tee "$EXPORT_ROOT/continue/extraction.log" | grep -q "Found [1-9]"; then
+if "$PYTHON_BIN" extract_continue.py --export_dir "$EXPORT_ROOT/continue" 2>&1 | tee "$EXPORT_ROOT/continue/extraction.log" | grep -q "Found [1-9]"; then
     found_tools+=("Continue")
 else
     not_found+=("Continue")
@@ -100,7 +111,7 @@ echo ""
 
 echo "🔍 Extracting from Gemini CLI..."
 mkdir -p "$EXPORT_ROOT/gemini"
-if python3 extract_gemini.py --export_dir "$EXPORT_ROOT/gemini" 2>&1 | tee "$EXPORT_ROOT/gemini/extraction.log" | grep -q "Total conversations: [1-9]"; then
+if "$PYTHON_BIN" extract_gemini.py --export_dir "$EXPORT_ROOT/gemini" 2>&1 | tee "$EXPORT_ROOT/gemini/extraction.log" | grep -q "Total conversations: [1-9]"; then
     found_tools+=("Gemini CLI")
 else
     not_found+=("Gemini CLI")
@@ -109,7 +120,7 @@ echo ""
 
 echo "🔍 Extracting from OpenCode..."
 mkdir -p "$EXPORT_ROOT/opencode"
-if python3 extract_opencode.py --export_dir "$EXPORT_ROOT/opencode" 2>&1 | tee "$EXPORT_ROOT/opencode/extraction.log" | grep -q "Total conversations extracted: [1-9]"; then
+if "$PYTHON_BIN" extract_opencode.py --export_dir "$EXPORT_ROOT/opencode" 2>&1 | tee "$EXPORT_ROOT/opencode/extraction.log" | grep -q "Total conversations extracted: [1-9]"; then
     found_tools+=("OpenCode")
 else
     not_found+=("OpenCode")
@@ -121,7 +132,7 @@ echo ""
 for tool in pi omp droid antigravity cline freebuff qwen deepseekharness kilocode; do
     echo "🔍 Extracting from $tool..."
     mkdir -p "$EXPORT_ROOT/$tool"
-    if python3 "extract_$tool.py" --export_dir "$EXPORT_ROOT/$tool" 2>&1 | tee "$EXPORT_ROOT/$tool/extraction.log" | grep -q "Total conversations: [1-9]"; then
+    if "$PYTHON_BIN" "extract_$tool.py" --export_dir "$EXPORT_ROOT/$tool" 2>&1 | tee "$EXPORT_ROOT/$tool/extraction.log" | grep -q "Total conversations: [1-9]"; then
         found_tools+=("$tool")
     else
         not_found+=("$tool")

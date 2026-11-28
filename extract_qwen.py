@@ -332,19 +332,17 @@ def extract_project_session(jsonl_file):
     """
     nodes = []
     try:
-        import io
-        from extraction_helpers import read_text_lossless
-        with io.StringIO(read_text_lossless(jsonl_file)) as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    node = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(node, dict) and node.get('uuid'):
-                    nodes.append(node)
+        from extraction_helpers import iter_text_lossless
+        for line in iter_text_lossless(jsonl_file):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                node = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(node, dict) and node.get('uuid'):
+                nodes.append(node)
     except OSError:
         return None
 
@@ -468,7 +466,11 @@ def find_project_sessions(installation):
 
 
 def main():
-    from extraction_helpers import parse_export_dir_arg, write_chat_exports
+    from extraction_helpers import (
+        make_chats_run_dir,
+        parse_export_dir_arg,
+        write_chat_record,
+    )
     export_dir = parse_export_dir_arg('qwen')
     print("=" * 80)
     print("QWEN CODE DATA EXTRACTION")
@@ -485,13 +487,63 @@ def main():
         print(f"   - {inst}")
     print()
 
-    all_conversations = []
+    run_dir = None
+    chats_dir = None
+    used_ids = set()
     per_install = {}
+
+    # Deduplicate by session_id across both formats (observed: no overlap,
+    # but keep the guard for safety).
+    merged = 0
+    best = {}
+    orphaned = []
+
+    stats_total = 0
+    total_messages = 0
+    with_thoughts = 0
+    complete = 0
+    with_tools = 0
+
+    def _stream_conv(conv):
+        nonlocal run_dir, chats_dir, stats_total, total_messages
+        nonlocal with_thoughts, complete, with_tools
+        if run_dir is None:
+            run_dir, chats_dir = make_chats_run_dir(
+                'qwen', export_dir=export_dir
+            )
+        idx = stats_total
+        msgs = conv.get('messages', [])
+        total_messages += len(msgs)
+        if any('thoughts' in m for m in msgs):
+            with_thoughts += 1
+        if any(m.get('role') == 'assistant' for m in msgs):
+            complete += 1
+        if any(m.get('tool_calls') for m in msgs):
+            with_tools += 1
+        inst = conv.get('installation')
+        if inst:
+            per_install[inst] = per_install.get(inst, 0) + 1
+        write_chat_record(chats_dir, conv, index=idx, used_ids=used_ids)
+        stats_total += 1
+
+    def _dedup_add(conv):
+        nonlocal merged
+        sid = conv.get('session_id')
+        if not sid:
+            orphaned.append(conv)
+            return
+        prev = best.get(sid)
+        if prev is None:
+            best[sid] = conv
+            return
+        merged += 1
+        if len(conv['messages']) > len(prev['messages']):
+            best[sid] = conv
 
     for installation in installations:
         print(f"📂 Processing: {installation}")
 
-        conversations = []
+        found = 0
         stubs = 0
         formats = Counter()
 
@@ -507,8 +559,9 @@ def main():
                 # Legacy sessions live under tmp/<project-hash>/chats/, so the
                 # dir name is the project hash (not a readable project name).
                 conv['project_hash'] = session_file.parent.parent.name
-                conversations.append(conv)
+                found += 1
                 formats[conv['session_format']] += 1
+                _dedup_add(conv)
             else:
                 stubs += 1
 
@@ -517,15 +570,14 @@ def main():
             if conv:
                 conv['installation'] = str(installation)
                 conv['project'] = project
-                conversations.append(conv)
+                found += 1
                 formats[conv['session_format']] += 1
+                _dedup_add(conv)
             else:
                 stubs += 1
 
-        all_conversations.extend(conversations)
-        per_install[str(installation)] = len(conversations)
-        if conversations:
-            print(f"   ✅ {len(conversations)} conversations "
+        if found:
+            print(f"   ✅ {found} conversations "
                   f"({stubs} stubs skipped) — {dict(formats)}")
         else:
             print(f"   ⚠️  No conversations found ({stubs} stubs skipped)")
@@ -535,45 +587,16 @@ def main():
     print("EXTRACTION COMPLETE")
     print("=" * 80)
 
-    if not all_conversations:
+    if not (orphaned or best):
         print("No conversations found!")
         return
 
-    # Deduplicate by session_id across both formats (observed: no overlap,
-    # but keep the guard for safety).
-    merged = 0
-    best = {}
-    orphaned = []
-    for conv in all_conversations:
-        sid = conv.get('session_id')
-        if not sid:
-            orphaned.append(conv)
-            continue
-        prev = best.get(sid)
-        if prev is None:
-            best[sid] = conv
-            continue
-        merged += 1
-        if len(conv['messages']) > len(prev['messages']):
-            best[sid] = conv
-    all_conversations = orphaned + list(best.values())
+    for conv in orphaned:
+        _stream_conv(conv)
+    for conv in best.values():
+        _stream_conv(conv)
 
-    # Recompute per-installation counts post-dedup.
-    per_install = {}
-    for conv in all_conversations:
-        inst = conv.get('installation')
-        if inst:
-            per_install[inst] = per_install.get(inst, 0) + 1
-
-    print(f"Total conversations: {len(all_conversations):,}")
-    total_messages = sum(len(c['messages']) for c in all_conversations)
-    with_thoughts = sum(1 for c in all_conversations
-                        if any('thoughts' in m for m in c['messages']))
-    complete = sum(1 for c in all_conversations
-                   if any(m['role'] == 'assistant' for m in c['messages']))
-    with_tools = sum(1 for c in all_conversations
-                     if any('tool_calls' in m for m in c['messages']))
-
+    print(f"Total conversations: {stats_total:,}")
     print(f"Complete conversations: {complete:,}")
     print(f"Total messages: {total_messages:,}")
     print(f"With thoughts: {with_thoughts:,}")
@@ -588,10 +611,10 @@ def main():
     print()
 
     # Save: per-chat JSON + metadata.json under <export_dir>/<readable_time>/chats/
-    run_dir, chats_dir, written = write_chat_exports(
-        all_conversations, 'qwen', export_dir=export_dir
-    )
-    print(f"✅ Saved {len(written)} chat(s) to {chats_dir}")
+    if run_dir is None:
+        run_dir, chats_dir = make_chats_run_dir('qwen', export_dir=export_dir)
+
+    print(f"✅ Saved {stats_total} chat(s) to {chats_dir}")
 
 
 if __name__ == '__main__':

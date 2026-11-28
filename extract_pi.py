@@ -21,9 +21,10 @@ from pathlib import Path
 
 from extraction_helpers import (
     ensure_unicode_stdio,
-    read_text_lossless,
+    iter_text_lossless,
+    make_chats_run_dir,
     resolve_export_dir,
-    write_chat_exports,
+    write_chat_record,
 )
 
 SKIP_ROLES = {'bashExecution', 'branchSummary', 'compactionSummary', 'custom'}
@@ -206,8 +207,7 @@ def _read_session(session_file, encoding=None):
     """Read only object records losslessly; malformed records do not discard the session."""
     entries = []
     try:
-        text = read_text_lossless(session_file, encoding=encoding)
-        for line in text.split('\n'):
+        for line in iter_text_lossless(session_file, encoding=encoding):
             line = line.strip()
             if not line:
                 continue
@@ -365,24 +365,34 @@ def extract_session(session_file, source):
 
 
 def extract_sessions(session_file, source, all_branches=False,
-                     parent_conv=None, subagent_info=None):
+                     parent_conv=None, subagent_info=None,
+                     on_conversation=None):
     entries = _read_session(session_file)
+    conversations = []
+
+    def _emit(conv):
+        if conv is None:
+            return
+        if on_conversation is not None:
+            on_conversation(conv)
+        else:
+            conversations.append(conv)
+
     if not all_branches:
-        conv = _convert_session(
+        _emit(_convert_session(
             entries, session_file, source,
             parent_conv=parent_conv, subagent_info=subagent_info,
-        )
-        return [conv] if conv else []
+        ))
+        return conversations
     nodes = [e for e in entries if e.get('type') not in ('session', 'title') and isinstance(e.get('id'), str)]
     parents = {e['parentId'] for e in nodes if isinstance(e.get('parentId'), str)}
     leaves = [e['id'] for e in nodes if e['id'] not in parents] or [None]
-    return [
-        c for leaf in leaves
-        if (c := _convert_session(
+    for leaf in leaves:
+        _emit(_convert_session(
             entries, session_file, source, leaf,
             parent_conv=parent_conv, subagent_info=subagent_info,
         ))
-    ]
+    return conversations
 
 
 def collect_subagent_calls(parent_entries):
@@ -474,12 +484,18 @@ def _is_child_session(path, root):
     return stem_file.exists()
 
 
-def extract_from_root(root, source, all_branches=False):
+def extract_from_root(root, source, all_branches=False, on_conversation=None):
     """Extract all conversations under a root, linking child subagent sessions."""
     conversations = []
     root = Path(root)
     if not root.is_dir():
         return conversations
+
+    def _emit(conv):
+        if on_conversation is not None:
+            on_conversation(conv)
+        else:
+            conversations.append(conv)
 
     seen_files = set()
     for path in sorted(root.rglob('*.jsonl')):
@@ -493,7 +509,7 @@ def extract_from_root(root, source, all_branches=False):
         entries = _read_session(path)
         parent_convs = extract_sessions(path, source, all_branches=all_branches)
         for conv in parent_convs:
-            conversations.append(conv)
+            _emit(conv)
 
         parent_ref = parent_convs[0] if parent_convs else None
         if parent_ref is None:
@@ -535,7 +551,8 @@ def extract_from_root(root, source, all_branches=False):
                 cp, source, all_branches=all_branches,
                 parent_conv=parent_ref, subagent_info=subagent_info,
             )
-            conversations.extend(child_convs)
+            for conv in child_convs:
+                _emit(conv)
 
     return conversations
 
@@ -569,48 +586,83 @@ def run(tool_label, source, dir_names, env_var, output_prefix,
         print(f"   - [{inst_source}] {inst}")
     print()
 
-    all_conversations = []
+    resolved_export_dir = resolve_export_dir(output_prefix, export_dir)
+    run_dir = None
+    chats_dir = None
+    used_ids = set()
+    written = []
+    current_installation = None
+
+    stats_total = 0
+    total_messages = 0
+    tool_calls = 0
+    with_reasoning = 0
+    subagents = 0
+    total_bytes = 0
+
+    def _stream_conv(conv):
+        nonlocal run_dir, chats_dir, stats_total, total_messages
+        nonlocal tool_calls, with_reasoning, subagents, total_bytes
+        if current_installation is not None and 'installation' not in conv:
+            conv['installation'] = current_installation
+        if run_dir is None:
+            run_dir, chats_dir = make_chats_run_dir(
+                output_prefix, export_dir=resolved_export_dir,
+                readable_time=readable_time,
+            )
+        idx = stats_total
+        msgs = conv.get('messages', [])
+        total_messages += len(msgs)
+        tool_calls += sum(len(m.get('tool_calls', [])) for m in msgs)
+        if any('reasoning' in m for m in msgs):
+            with_reasoning += 1
+        if conv.get('subagent'):
+            subagents += 1
+        record = write_chat_record(
+            chats_dir, conv, index=idx, used_ids=used_ids
+        )
+        written.append(record)
+        _, chat_file, meta_file = record
+        stats_total += 1
+        total_bytes += chat_file.stat().st_size + meta_file.stat().st_size
+
     for inst_source, installation in installations:
         print(f"📂 Processing [{inst_source}]: {installation}")
         session_files = find_all_sessions(installation)
         print(f"   Found {len(session_files)} session files")
-        convs = extract_from_root(installation, inst_source, all_branches=all_branches)
-        for conv in convs:
-            conv['installation'] = str(installation)
-            all_conversations.append(conv)
-        print(f"   ✅ {len(convs)} conversations")
+        before = stats_total
+        current_installation = str(installation)
+        extract_from_root(
+            installation, inst_source,
+            all_branches=all_branches, on_conversation=_stream_conv,
+        )
+        print(f"   ✅ {stats_total - before} conversations")
 
     print()
     print("=" * 80)
     print("EXTRACTION COMPLETE")
     print("=" * 80)
-    print(f"Total conversations: {len(all_conversations):,}")
-    if not all_conversations:
+    print(f"Total conversations: {stats_total:,}")
+    if stats_total == 0:
         print("No conversations found!")
-        return []
+        return written
 
-    total_messages = sum(len(c['messages']) for c in all_conversations)
-    tool_calls = sum(len(m.get('tool_calls', [])) for c in all_conversations for m in c['messages'])
-    with_reasoning = sum(1 for c in all_conversations if any('reasoning' in m for m in c['messages']))
-    subagents = sum(1 for c in all_conversations if c.get('subagent'))
     print(f"Total messages: {total_messages:,}")
     print(f"Tool calls: {tool_calls:,}")
     print(f"With reasoning: {with_reasoning:,}")
     print(f"Subagent sessions: {subagents:,}")
     print()
 
-    resolved_export_dir = resolve_export_dir(output_prefix, export_dir)
-    run_dir, chats_dir, written = write_chat_exports(
-        all_conversations,
-        output_prefix,
-        export_dir=resolved_export_dir,
-        readable_time=readable_time,
-    )
-    total_bytes = sum(cf.stat().st_size + mf.stat().st_size for _, cf, mf in written)
-    print(f"✅ Saved {len(written)} chat(s) to: {chats_dir}")
+    if run_dir is None:
+        run_dir, chats_dir = make_chats_run_dir(
+            output_prefix, export_dir=resolved_export_dir,
+            readable_time=readable_time,
+        )
+
+    print(f"✅ Saved {stats_total} chat(s) to: {chats_dir}")
     print(f"   Size: {total_bytes / 1024 / 1024:.2f} MB")
     print("   Format: per-chat JSON + metadata.json")
-    return all_conversations
+    return written
 
 
 def main():

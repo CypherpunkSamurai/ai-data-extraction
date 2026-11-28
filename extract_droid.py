@@ -5,16 +5,17 @@ Includes: messages, tool use/results, thinking blocks, todo snapshots,
 compaction summaries, and per-session settings metadata.
 """
 
-import io
 import json
 import re
 from pathlib import Path
 
 from extraction_helpers import (
     ensure_unicode_stdio,
+    iter_text_lossless,
+    make_chats_run_dir,
     parse_export_dir_arg,
     read_text_lossless,
-    write_chat_exports,
+    write_chat_record,
 )
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -154,7 +155,7 @@ def normalize_droid_message(entry):
     return normalized
 
 
-def extract_droid_sessions():
+def extract_droid_sessions(on_conversation=None):
     sessions_dir = find_droid_sessions()
     if not sessions_dir:
         return []
@@ -183,55 +184,54 @@ def extract_droid_sessions():
             calling_tool_use_id = None
             is_manual_title = None
 
-            with io.StringIO(read_text_lossless(jsonl_file)) as f:
-                for line in f:
-                    if not line.strip():
-                        continue
+            for line in iter_text_lossless(jsonl_file):
+                if not line.strip():
+                    continue
 
-                    try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
 
-                    if not isinstance(obj, dict):
-                        continue
-                    entry_type = obj.get("type")
+                if not isinstance(obj, dict):
+                    continue
+                entry_type = obj.get("type")
 
-                    if entry_type == "session_start":
-                        session_id = obj.get("id", session_id)
-                        session_title = obj.get("title")
-                        session_display_title = obj.get("sessionTitle")
-                        session_owner = obj.get("owner")
-                        session_version = obj.get("version")
-                        session_cwd = obj.get("cwd")
-                        session_type = obj.get("decompSessionType")
-                        mission_id = obj.get("decompMissionId")
-                        calling_session_id = obj.get("callingSessionId")
-                        calling_tool_use_id = obj.get("callingToolUseId")
-                        is_manual_title = obj.get("isSessionTitleManuallySet")
+                if entry_type == "session_start":
+                    session_id = obj.get("id", session_id)
+                    session_title = obj.get("title")
+                    session_display_title = obj.get("sessionTitle")
+                    session_owner = obj.get("owner")
+                    session_version = obj.get("version")
+                    session_cwd = obj.get("cwd")
+                    session_type = obj.get("decompSessionType")
+                    mission_id = obj.get("decompMissionId")
+                    calling_session_id = obj.get("callingSessionId")
+                    calling_tool_use_id = obj.get("callingToolUseId")
+                    is_manual_title = obj.get("isSessionTitleManuallySet")
 
-                    elif entry_type == "message":
-                        normalized = normalize_droid_message(obj)
-                        if (normalized.get("content") or normalized.get("thinking")
-                                or normalized.get("tool_uses") or normalized.get("tool_results")
-                                or normalized.get("other_items")):
-                            messages.append(normalized)
+                elif entry_type == "message":
+                    normalized = normalize_droid_message(obj)
+                    if (normalized.get("content") or normalized.get("thinking")
+                            or normalized.get("tool_uses") or normalized.get("tool_results")
+                            or normalized.get("other_items")):
+                        messages.append(normalized)
 
-                    elif entry_type == "todo_state":
-                        todo_states.append({
-                            "timestamp": obj.get("timestamp"),
-                            "message_index": obj.get("messageIndex"),
-                            "todos": obj.get("todos"),
-                        })
+                elif entry_type == "todo_state":
+                    todo_states.append({
+                        "timestamp": obj.get("timestamp"),
+                        "message_index": obj.get("messageIndex"),
+                        "todos": obj.get("todos"),
+                    })
 
-                    elif entry_type == "compaction_state":
-                        compaction_states.append({
-                            "timestamp": obj.get("timestamp"),
-                            "summary_text": obj.get("summaryText"),
-                        })
+                elif entry_type == "compaction_state":
+                    compaction_states.append({
+                        "timestamp": obj.get("timestamp"),
+                        "summary_text": obj.get("summaryText"),
+                    })
 
-                    else:
-                        extra_events.append(obj)
+                else:
+                    extra_events.append(obj)
 
             if not messages and not extra_events:
                 continue
@@ -315,7 +315,10 @@ def extract_droid_sessions():
 
                 conversation["settings_file"] = str(settings_file)
 
-            conversations.append(conversation)
+            if on_conversation is not None:
+                on_conversation(conversation)
+            else:
+                conversations.append(conversation)
 
         except Exception as e:
             print(f"Error processing {jsonl_file}: {e}")
@@ -342,24 +345,51 @@ def main():
     print(f"✅ Found sessions directory: {sessions_dir}")
     print()
 
-    conversations = extract_droid_sessions()
+    run_dir = None
+    chats_dir = None
+    used_ids = set()
 
-    if not conversations:
+    stats_total = 0
+    total_messages = 0
+    user_messages = 0
+    assistant_messages = 0
+    with_tools = 0
+    with_thinking = 0
+    with_settings = 0
+    total_bytes = 0
+
+    def _stream_conv(conv):
+        nonlocal run_dir, chats_dir, stats_total, total_messages
+        nonlocal user_messages, assistant_messages, with_tools
+        nonlocal with_thinking, with_settings, total_bytes
+        if run_dir is None:
+            run_dir, chats_dir = make_chats_run_dir(
+                "droid", export_dir=export_dir
+            )
+        idx = stats_total
+        msgs = conv.get("messages", [])
+        total_messages += len(msgs)
+        user_messages += sum(1 for m in msgs if m.get("role") == "user")
+        assistant_messages += sum(1 for m in msgs if m.get("role") == "assistant")
+        if any("tool_uses" in m or "tool_results" in m for m in msgs):
+            with_tools += 1
+        if any("thinking" in m for m in msgs):
+            with_thinking += 1
+        if "settings" in conv:
+            with_settings += 1
+        _, chat_file, meta_file = write_chat_record(
+            chats_dir, conv, index=idx, used_ids=used_ids
+        )
+        stats_total += 1
+        total_bytes += chat_file.stat().st_size + meta_file.stat().st_size
+
+    extract_droid_sessions(on_conversation=_stream_conv)
+
+    if stats_total == 0:
         print("❌ No Droid sessions found!")
         return
 
-    print(f"Total conversations: {len(conversations):,}")
-
-    total_messages = sum(len(c["messages"]) for c in conversations)
-    user_messages = sum(1 for c in conversations for m in c["messages"] if m["role"] == "user")
-    assistant_messages = sum(1 for c in conversations for m in c["messages"] if m["role"] == "assistant")
-    with_tools = sum(
-        1
-        for c in conversations
-        if any("tool_uses" in m or "tool_results" in m for m in c["messages"])
-    )
-    with_thinking = sum(1 for c in conversations if any("thinking" in m for m in c["messages"]))
-    with_settings = sum(1 for c in conversations if "settings" in c)
+    print(f"Total conversations: {stats_total:,}")
 
     print(f"Total messages: {total_messages:,}")
     print(f"User messages: {user_messages:,}")
@@ -369,12 +399,12 @@ def main():
     print(f"With settings metadata: {with_settings:,}")
     print()
 
-    run_dir, chats_dir, written = write_chat_exports(
-        conversations, "droid", export_dir=export_dir
-    )
+    if run_dir is None:
+        run_dir, chats_dir = make_chats_run_dir(
+            "droid", export_dir=export_dir
+        )
 
-    total_bytes = sum(cf.stat().st_size + mf.stat().st_size for _, cf, mf in written)
-    print(f"✅ Saved {len(written)} chat(s) to: {chats_dir}")
+    print(f"✅ Saved {stats_total} chat(s) to: {chats_dir}")
     print(f"   Size: {total_bytes / 1024 / 1024:.2f} MB")
     print("   Format: per-chat JSON + metadata.json")
 

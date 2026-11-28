@@ -391,8 +391,8 @@ def extract_conversation_from_chat(chat_dir, project_name, manicode_root,
         log_file = chat_dir / 'log.jsonl'
         events = []
         if log_file.exists():
-            from extraction_helpers import read_text_lossless
-            for line in read_text_lossless(log_file).split('\n'):
+            from extraction_helpers import iter_text_lossless
+            for line in iter_text_lossless(log_file):
                 line = line.strip()
                 if not line:
                     continue
@@ -618,7 +618,6 @@ def main():
         if run_dir is None:
             run_dir, chats_dir = make_chats_run_dir('freebuff', export_dir=export_dir)
         idx = total_convs
-        total_convs += 1
         msgs = conv.get('messages', [])
         total_messages += conv.get('message_count', len(msgs))
         if conv.get('has_tool_calls'):
@@ -628,6 +627,7 @@ def main():
         if any(m.get('subagents') for m in msgs):
             with_subagents += 1
         write_chat_record(chats_dir, conv, index=idx, used_ids=used_ids)
+        total_convs += 1
         conv.clear()
         gc.collect()
 

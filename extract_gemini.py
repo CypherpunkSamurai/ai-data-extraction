@@ -24,7 +24,6 @@ multiple snapshot files (same session_id across project dirs or runs) are
 deduplicated keeping the richest copy.
 """
 
-import io
 import json
 import os
 import platform
@@ -32,9 +31,11 @@ from pathlib import Path
 
 from extraction_helpers import (
     ensure_unicode_stdio,
+    iter_text_lossless,
+    make_chats_run_dir,
     parse_export_dir_arg,
     read_text_lossless,
-    write_chat_exports,
+    write_chat_record,
 )
 
 
@@ -169,32 +170,31 @@ def extract_gemini_session_jsonl(session_file):
     messages_by_id = {}
 
     try:
-        with io.StringIO(read_text_lossless(session_file)) as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
+        for line in iter_text_lossless(session_file):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
 
-                if 'type' not in obj:
-                    if 'sessionId' in obj:
-                        header = obj
-                    elif '$set' in obj:
-                        msgs = (obj.get('$set') or {}).get('messages')
-                        if isinstance(msgs, list):
-                            for idx, m in enumerate(msgs):
-                                if isinstance(m, dict):
-                                    mid = m.get('id') or f'_set_{len(messages_by_id)}_{idx}'
-                                    messages_by_id[mid] = m
-                    continue
+            if 'type' not in obj:
+                if 'sessionId' in obj:
+                    header = obj
+                elif '$set' in obj:
+                    msgs = (obj.get('$set') or {}).get('messages')
+                    if isinstance(msgs, list):
+                        for idx, m in enumerate(msgs):
+                            if isinstance(m, dict):
+                                mid = m.get('id') or f'_set_{len(messages_by_id)}_{idx}'
+                                messages_by_id[mid] = m
+                continue
 
-                mid = obj.get('id') or f'_line_{len(messages_by_id)}'
-                messages_by_id[mid] = obj
+            mid = obj.get('id') or f'_line_{len(messages_by_id)}'
+            messages_by_id[mid] = obj
     except OSError:
         return None
 
@@ -326,8 +326,46 @@ def main():
         print(f"   - {inst}")
     print()
 
-    all_conversations = []
+    run_dir = None
+    chats_dir = None
+    used_ids = set()
     installation_stats = {}
+
+    merged = 0
+    best = {}
+    orphaned = []
+
+    stats_total = 0
+    total_messages = 0
+    with_thoughts = 0
+    complete = 0
+    jsonl_count = 0
+    total_bytes = 0
+
+    def _stream_conv(conv):
+        nonlocal run_dir, chats_dir, stats_total, total_messages
+        nonlocal with_thoughts, complete, jsonl_count, total_bytes
+        if run_dir is None:
+            run_dir, chats_dir = make_chats_run_dir(
+                'gemini', export_dir=export_dir
+            )
+        idx = stats_total
+        msgs = conv.get('messages', [])
+        total_messages += len(msgs)
+        if any('thoughts' in m for m in msgs):
+            with_thoughts += 1
+        if any(m.get('role') == 'assistant' for m in msgs):
+            complete += 1
+        if conv.get('session_format') == 'jsonl':
+            jsonl_count += 1
+        inst = conv.get('installation')
+        if inst:
+            installation_stats[inst] = installation_stats.get(inst, 0) + 1
+        _, chat_file, meta_file = write_chat_record(
+            chats_dir, conv, index=idx, used_ids=used_ids
+        )
+        stats_total += 1
+        total_bytes += chat_file.stat().st_size + meta_file.stat().st_size
 
     for installation in installations:
         print(f"📂 Processing: {installation}")
@@ -335,21 +373,36 @@ def main():
         session_files = find_all_gemini_sessions(installation)
         print(f"   Found {len(session_files)} session files")
 
-        conversations = []
+        found = 0
         stubs = 0
         for session_file in session_files:
             conv = extract_gemini_session(session_file)
             if conv:
                 conv['installation'] = str(installation)
-                conversations.append(conv)
+                found += 1
+                sid = conv.get('session_id')
+                if not sid:
+                    orphaned.append(conv)
+                    continue
+                prev = best.get(sid)
+                if prev is None:
+                    best[sid] = conv
+                    continue
+                merged += 1
+                prev_msgs = len(prev['messages'])
+                cur_msgs = len(conv['messages'])
+                if cur_msgs > prev_msgs:
+                    best[sid] = conv
+                elif cur_msgs == prev_msgs:
+                    if (conv.get('session_format') == 'jsonl'
+                            and prev.get('session_format') != 'jsonl'):
+                        best[sid] = conv
             else:
                 stubs += 1
 
-        if conversations:
-            all_conversations.extend(conversations)
-            installation_stats[str(installation)] = len(conversations)
+        if found:
             print(
-                f"   ✅ {len(conversations)} conversations "
+                f"   ✅ {found} conversations "
                 f"({stubs} info-only stubs skipped)"
             )
         else:
@@ -363,55 +416,16 @@ def main():
     print("EXTRACTION COMPLETE")
     print("=" * 80)
 
-    if not all_conversations:
+    if not (orphaned or best):
         print("No conversations found!")
         return
 
-    merged = 0
-    best = {}
-    orphaned = []
-    for conv in all_conversations:
-        sid = conv.get('session_id')
-        if not sid:
-            orphaned.append(conv)
-            continue
-        prev = best.get(sid)
-        if prev is None:
-            best[sid] = conv
-            continue
-        merged += 1
-        prev_msgs = len(prev['messages'])
-        cur_msgs = len(conv['messages'])
-        if cur_msgs > prev_msgs:
-            best[sid] = conv
-        elif cur_msgs == prev_msgs:
-            if (conv.get('session_format') == 'jsonl'
-                    and prev.get('session_format') != 'jsonl'):
-                best[sid] = conv
-    all_conversations = orphaned + list(best.values())
+    for conv in orphaned:
+        _stream_conv(conv)
+    for conv in best.values():
+        _stream_conv(conv)
 
-    installation_stats = {}
-    for conv in all_conversations:
-        inst = conv.get('installation')
-        if inst:
-            installation_stats[inst] = installation_stats.get(inst, 0) + 1
-
-    print(f"Total conversations: {len(all_conversations):,}")
-
-    total_messages = sum(len(c['messages']) for c in all_conversations)
-    with_thoughts = sum(
-        1 for c in all_conversations
-        if any('thoughts' in m for m in c['messages'])
-    )
-    complete = sum(
-        1 for c in all_conversations
-        if any(m['role'] == 'assistant' for m in c['messages'])
-    )
-    jsonl_count = sum(
-        1 for c in all_conversations
-        if c.get('session_format') == 'jsonl'
-    )
-
+    print(f"Total conversations: {stats_total:,}")
     print(f"Complete conversations: {complete:,}")
     print(f"Total messages: {total_messages:,}")
     print(f"With thoughts: {with_thoughts:,}")
@@ -426,11 +440,10 @@ def main():
         print(f"  {Path(inst).name:20} {count:5,} conversations")
     print()
 
-    run_dir, chats_dir, written = write_chat_exports(
-        all_conversations, 'gemini', export_dir=export_dir
-    )
-    total_bytes = sum(cf.stat().st_size + mf.stat().st_size for _, cf, mf in written)
-    print(f"✅ Saved {len(written)} chat(s) to: {chats_dir}")
+    if run_dir is None:
+        run_dir, chats_dir = make_chats_run_dir('gemini', export_dir=export_dir)
+
+    print(f"✅ Saved {stats_total} chat(s) to: {chats_dir}")
     print(f"   Size: {total_bytes / 1024 / 1024:.2f} MB")
     print("   Format: per-chat JSON + metadata.json")
 

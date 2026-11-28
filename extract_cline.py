@@ -646,7 +646,7 @@ def extract_workspace_state(cline_data_dir, workspace_id):
     return load_json_file(state_file)
 
 
-def extract_from_cline_dir(cline_data_dir):
+def extract_from_cline_dir(cline_data_dir, on_conversation=None):
     """Extract all conversations from a Cline data directory."""
     conversations = []
 
@@ -659,7 +659,10 @@ def extract_from_cline_dir(cline_data_dir):
         try:
             conv = extract_conversation_from_session(session_dir, cline_data_dir)
             if conv:
-                conversations.append(conv)
+                if on_conversation is not None:
+                    on_conversation(conv)
+                else:
+                    conversations.append(conv)
         except Exception as e:
             print(f"  Error processing session {session_dir.name}: {e}")
             continue
@@ -679,41 +682,44 @@ def _safe_json_parse(value):
         return value
 
 
-def extract_from_sqlite(db_path, db_records=None):
+def extract_from_sqlite(db_path, db_records=None, on_conversation=None):
     """Extract conversations from a Cline SQLite database if present."""
     conversations = []
     db_path = Path(db_path)
     if not db_path.exists():
         return conversations
 
+    conn = None
     try:
         conn = sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)
         conn.execute("PRAGMA busy_timeout=10000")
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
     except Exception as e:
+        if conn is not None:
+            conn.close()
         print(f"  Error opening database {db_path}: {e}")
         return conversations
 
     try:
-        cur.execute(
+        tables = [r[0] for r in cur.execute(
             "SELECT name FROM sqlite_master WHERE type='table'"
-        )
-        tables = [r[0] for r in cur.fetchall()]
+        )]
         if 'sessions' not in tables:
             return conversations
 
-        sess_cols = {r[1] for r in cur.execute("PRAGMA table_info(sessions)").fetchall()}
+        sess_cols = {r[1] for r in cur.execute("PRAGMA table_info(sessions)")}
         order_col = 'created_at' if 'created_at' in sess_cols else 'rowid'
-        cur.execute(f"SELECT * FROM sessions ORDER BY {order_col}")
-        sessions = cur.fetchall()
 
         has_messages_table = 'messages' in tables
         msg_cols = set()
         if has_messages_table:
-            msg_cols = {r[1] for r in cur.execute("PRAGMA table_info(messages)").fetchall()}
+            msg_cols = {r[1] for r in cur.execute("PRAGMA table_info(messages)")}
         msg_order = next((c for c in ('created_at', 'ts', 'timestamp', 'id') if c in msg_cols), 'rowid')
         msg_sid_col = 'session_id' if 'session_id' in msg_cols else ('sessionId' if 'sessionId' in msg_cols else None)
+
+        sessions = cur.execute(f"SELECT * FROM sessions ORDER BY {order_col}")
+        msg_cur = conn.cursor()
 
         db_sessions_meta = []
         for s in sessions:
@@ -737,33 +743,35 @@ def extract_from_sqlite(db_path, db_records=None):
 
                 if has_messages_table and msg_sid_col:
                     try:
-                        cur.execute(
+                        msg_rows = msg_cur.execute(
                             f"SELECT * FROM messages WHERE {msg_sid_col} = ? ORDER BY {msg_order}",
                             (session_id,),
                         )
-                        msg_rows = cur.fetchall()
-                        if msg_rows:
-                            messages = []
-                            for m in msg_rows:
-                                m = dict(m)
-                                msg_data = m.get('data')
-                                if isinstance(msg_data, str):
-                                    msg_data = _safe_json_parse(msg_data)
-                                if isinstance(msg_data, dict):
-                                    merged = dict(msg_data)
-                                    for k, v in m.items():
-                                        if k != 'data' and v is not None and k not in merged:
-                                            merged[k] = v
-                                    messages.append(merged)
-                                else:
-                                    messages.append(m)
+                        messages = []
+                        for m in msg_rows:
+                            m = dict(m)
+                            msg_data = m.get('data')
+                            if isinstance(msg_data, str):
+                                msg_data = _safe_json_parse(msg_data)
+                            if isinstance(msg_data, dict):
+                                merged = dict(msg_data)
+                                for k, v in m.items():
+                                    if k != 'data' and v is not None and k not in merged:
+                                        merged[k] = v
+                                messages.append(merged)
+                            else:
+                                messages.append(m)
+                        if messages:
                             conversation['messages'] = messages
                             conversation['message_count'] = len(messages)
                     except sqlite3.OperationalError:
                         pass
 
                 db_sessions_meta.append(s)
-                conversations.append(conversation)
+                if on_conversation is not None:
+                    on_conversation(conversation)
+                else:
+                    conversations.append(conversation)
 
             except Exception as e:
                 print(f"  Error processing session {s.get('id', 'unknown')}: {e}")
@@ -925,55 +933,79 @@ def main():
         print(f"  - [{install_type}] {install_dir}")
     print()
 
-    all_conversations = []
+    from extraction_helpers import (
+        make_chats_run_dir,
+        resolve_export_dir,
+        write_chat_record,
+        write_json_file,
+    )
+
+    # Save: per-chat JSON + metadata.json under <export_dir>/<readable_time>/chats/
+    export_dir = resolve_export_dir('cline', arg_export_dir)
     db_records = []
+    run_dir = None
+    chats_dir = None
+    used_ids = set()
+    stats_total = 0
+    total_messages = 0
+    with_tools = 0
+    with_llm = 0
+
+    def _stream_conv(conv):
+        nonlocal run_dir, chats_dir, stats_total, total_messages
+        nonlocal with_tools, with_llm
+        if run_dir is None:
+            run_dir, chats_dir = make_chats_run_dir('cline', export_dir=export_dir)
+        idx = stats_total
+        total_messages += conv.get('message_count', len(conv.get('messages', [])))
+        if conv.get('has_tool_calls'):
+            with_tools += 1
+        if conv.get('llm_call'):
+            with_llm += 1
+        write_chat_record(chats_dir, conv, index=idx, used_ids=used_ids)
+        stats_total += 1
 
     for install_type, install_dir in installations:
         print(f"Processing [{install_type}]: {install_dir}")
+        before = stats_total
 
         if install_type == 'json':
-            conversations = extract_from_cline_dir(install_dir)
-            print(f"  Extracted {len(conversations)} conversations from JSON sessions")
+            extract_from_cline_dir(install_dir, on_conversation=_stream_conv)
+            print(f"  Extracted {stats_total - before} conversations from JSON sessions")
 
         elif install_type == 'sqlite':
             if include_sqlite:
-                conversations = extract_from_sqlite(install_dir, db_records=db_records)
-                print(f"  Extracted {len(conversations)} conversations from SQLite")
+                extract_from_sqlite(
+                    install_dir, db_records=db_records, on_conversation=_stream_conv
+                )
+                print(f"  Extracted {stats_total - before} conversations from SQLite")
             else:
                 print(f"  Skipping SQLite (use --sqlite to include)")
-                conversations = []
 
-        all_conversations.extend(conversations)
         print()
 
-    if not all_conversations:
+    if stats_total == 0:
         print("No conversation data found!")
         return
 
     print("=" * 80)
-    print(f"Total conversations: {len(all_conversations)}")
-
-    total_messages = sum(c.get('message_count', len(c.get('messages', []))) for c in all_conversations)
-    with_tools = sum(1 for c in all_conversations if c.get('has_tool_calls'))
-    with_llm = sum(1 for c in all_conversations if c.get('llm_call'))
+    print(f"Total conversations: {stats_total}")
 
     print(f"Total messages: {total_messages}")
     print(f"Conversations with tool calls: {with_tools}")
     print(f"Conversations with LLM call data: {with_llm}")
     print()
 
-    # Save: per-chat JSON + metadata.json under <export_dir>/<readable_time>/chats/
-    from extraction_helpers import resolve_export_dir, write_chat_exports
-    export_dir = resolve_export_dir('cline', arg_export_dir)
-    run_dir, chats_dir, written = write_chat_exports(
-        all_conversations,
-        'cline',
-        export_dir=export_dir,
-        db_metadata={'source': 'cline-sqlite', 'databases': db_records} if db_records else None,
-    )
-    print(f"✅ Saved {len(written)} chat(s) to {chats_dir}")
+    if run_dir is None:
+        run_dir, chats_dir = make_chats_run_dir('cline', export_dir=export_dir)
+
+    print(f"✅ Saved {stats_total} chat(s) to {chats_dir}")
     if db_records:
-        print(f"   DB metadata: {run_dir / 'db_metadata.json'}")
+        meta_path = write_json_file(
+            run_dir / 'db_metadata.json',
+            {'source': 'cline-sqlite', 'databases': db_records},
+        )
+        print(f"   DB metadata: {meta_path}")
 
 
 if __name__ == '__main__':

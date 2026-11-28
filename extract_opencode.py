@@ -583,22 +583,26 @@ def extract_sqlite_conversations(db_path, include_events=False, raw_parts=False,
         print(f"  Database not found: {db_path}")
         return conversations
 
+    conn = None
     try:
         conn = sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)
         conn.execute("PRAGMA busy_timeout=10000")
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
     except Exception as e:
+        if conn is not None:
+            conn.close()
         print(f"  Error opening database {db_path}: {e}")
         return conversations
 
     try:
-        cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        tables = {row['name'] for row in cur.fetchall()}
+        tables = {
+            row['name'] for row in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
 
         project_map = {}
         if 'project' in tables:
-            proj_cols = [r['name'] for r in cur.execute("PRAGMA table_info(project)").fetchall()]
+            proj_cols = [r['name'] for r in cur.execute("PRAGMA table_info(project)")]
             if 'id' in proj_cols:
                 for row in cur.execute(f"SELECT {', '.join(proj_cols)} FROM project"):
                     d = dict(row)
@@ -606,7 +610,7 @@ def extract_sqlite_conversations(db_path, include_events=False, raw_parts=False,
 
         workspace_rows = []
         if 'workspace' in tables:
-            ws_cols = [r['name'] for r in cur.execute("PRAGMA table_info(workspace)").fetchall()]
+            ws_cols = [r['name'] for r in cur.execute("PRAGMA table_info(workspace)")]
             if ws_cols:
                 for row in cur.execute(f"SELECT {', '.join(ws_cols)} FROM workspace"):
                     workspace_rows.append(dict(row))
@@ -614,10 +618,9 @@ def extract_sqlite_conversations(db_path, include_events=False, raw_parts=False,
         if 'session' not in tables:
             return conversations
 
-        cur.execute("PRAGMA table_info(session)")
-        existing_cols = {row['name'] for row in cur.fetchall()}
+        existing_cols = {row['name'] for row in cur.execute("PRAGMA table_info(session)")}
         part_cols = (
-            {row['name'] for row in cur.execute("PRAGMA table_info(part)").fetchall()}
+            {row['name'] for row in cur.execute("PRAGMA table_info(part)")}
             if 'part' in tables else set()
         )
         part_has_time = 'time_created' in part_cols
@@ -637,10 +640,10 @@ def extract_sqlite_conversations(db_path, include_events=False, raw_parts=False,
         ]
         cols = [c for c in all_session_cols if c in existing_cols]
         order_col = 'time_created' if 'time_created' in existing_cols else 'rowid'
-        cur.execute(f"SELECT {', '.join(cols)} FROM session ORDER BY {order_col}")
-        sessions = cur.fetchall()
+        sessions = cur.execute(f"SELECT {', '.join(cols)} FROM session ORDER BY {order_col}")
 
         msg_cur = conn.cursor()
+        parts_cur = conn.cursor()
         ev_cur = conn.cursor() if (include_events and 'event' in tables) else None
         storage_root = str(db_path)
         db_session_metas = []
@@ -678,20 +681,16 @@ def extract_sqlite_conversations(db_path, include_events=False, raw_parts=False,
                 workspace_id = s.get('workspace_id')
                 session_path = s.get('path')
 
-                msg_cur.execute(
+                messages_raw = msg_cur.execute(
                     "SELECT id, session_id, time_created, data "
                     "FROM message WHERE session_id = ? "
                     "ORDER BY time_created",
                     (session_id,),
                 )
-                messages_raw = msg_cur.fetchall()
-                if not messages_raw:
-                    continue
 
                 parts_by_message = defaultdict(list)
                 if 'part' in tables:
-                    msg_cur.execute(part_select_sql, (session_id,))
-                    parts_rows = msg_cur.fetchall()
+                    parts_rows = list(parts_cur.execute(part_select_sql, (session_id,)))
                     if part_has_time and len(parts_rows) > 1:
                         parts_rows.sort(key=lambda r: (r['time_created'] or 0))
                     for p in parts_rows:
@@ -820,12 +819,11 @@ def extract_sqlite_conversations(db_path, include_events=False, raw_parts=False,
 
                 if ev_cur is not None:
                     try:
-                        ev_cur.execute(
+                        evs_raw = list(ev_cur.execute(
                             "SELECT type, seq, data FROM event "
                             "WHERE aggregate_id = ? ORDER BY seq",
                             (session_id,),
-                        )
-                        evs_raw = ev_cur.fetchall()
+                        ))
                         if evs_raw:
                             conv['events'] = [
                                 {
@@ -1119,7 +1117,6 @@ def main():
         if run_dir is None:
             run_dir, chats_dir = make_chats_run_dir('opencode', export_dir=export_dir)
         idx = stats_total
-        stats_total += 1
         msgs = conv.get('messages', [])
         total_messages += len(msgs)
         if any(m.get('tool_calls') or m.get('tool_results') for m in msgs):
@@ -1133,6 +1130,7 @@ def main():
         _, chat_file, meta_file = write_chat_record(
             chats_dir, conv, index=idx, used_ids=used_ids
         )
+        stats_total += 1
         total_bytes += chat_file.stat().st_size + meta_file.stat().st_size
 
     for install_type, install_dir in installations:

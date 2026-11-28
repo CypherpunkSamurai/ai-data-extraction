@@ -14,6 +14,8 @@ Outputs native per-chat JSON + companion .metadata.json under:
 """
 
 import argparse
+import io
+import itertools
 import json
 import os
 import platform
@@ -23,10 +25,14 @@ from collections import defaultdict
 from pathlib import Path
 
 from extraction_helpers import (
+    _open_read_retry,
     ensure_unicode_stdio,
+    iter_text_lossless,
+    make_chats_run_dir,
     read_text_lossless,
     resolve_export_dir,
-    write_chat_exports,
+    write_chat_record,
+    write_json_file,
 )
 
 
@@ -136,26 +142,43 @@ def decompress_zstd_bytes(raw):
     )
 
 
-def _read_jsonl_events(path):
-    """Read a plain or .zstd/.zst JSONL file into parsed dict events."""
+def _iter_jsonl_events(path):
+    """Yield parsed dict events from a plain or .zstd/.zst JSONL file.
+
+    Plain files are streamed line by line. Zstd frames must be decompressed as
+    a unit, but the decoded text is consumed through StringIO so no second
+    ``splitlines`` list is materialized alongside it.
+    """
     path = Path(path)
     if path.suffix.lower() in ('.zstd', '.zst'):
-        text = decompress_zstd_bytes(path.read_bytes())
+        with _open_read_retry(path) as fh:
+            text = decompress_zstd_bytes(fh.read())
+        lines = io.StringIO(text, newline=None)
     else:
-        text = read_text_lossless(path)
+        lines = iter_text_lossless(path)
 
-    events = []
-    for line in text.splitlines():
+    for line in lines:
         s = line.strip()
         if not s:
             continue
         try:
             obj = json.loads(s)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError):
             continue
         if isinstance(obj, dict):
-            events.append(obj)
-    return events
+            yield obj
+
+
+def _read_jsonl_events(path, as_list=True):
+    """Read a plain or .zstd/.zst JSONL file into parsed dict events.
+
+    Returns a list by default for direct callers; pass ``as_list=False`` to get
+    a generator that parses one event at a time instead.
+    """
+    stream = _iter_jsonl_events(path)
+    if as_list:
+        return list(stream)
+    return stream
 
 
 def _extract_text_from_blocks(content):
@@ -229,8 +252,13 @@ def _load_dsh_storage_metadata(root):
 def parse_dsh_session_events(events, source_file=None, include_system=True,
                              include_events=False):
     """Parse DSH v4 (or compatible) event log lines into a native conversation dict."""
-    if not events:
+    if include_events:
+        events = list(events)
+    stream = iter(events)
+    first = next(stream, None)
+    if first is None:
         return None
+    stream = itertools.chain((first,), stream)
 
     messages = []
     system_prompts = []
@@ -247,7 +275,7 @@ def parse_dsh_session_events(events, source_file=None, include_system=True,
     jobs = {}
     session_id = None
 
-    for ev in events:
+    for ev in stream:
         etype = ev.get('type')
         data = ev.get('data') if isinstance(ev.get('data'), dict) else {}
         ts = ev.get('time')
@@ -524,7 +552,7 @@ def _enrich_with_projcache(conv, ws_data, projcache):
                 break
 
 
-def _extract_tasks_runtime(runtime_dir):
+def _extract_tasks_runtime(runtime_dir, on_conversation=None):
     """Extract conversations from ~/.deepseek/tasks/runtime/{threads,turns,items} if present."""
     rdir = Path(runtime_dir)
     threads_dir = rdir / 'threads'
@@ -580,7 +608,7 @@ def _extract_tasks_runtime(runtime_dir):
                 m['tool_calls'] = tcs
             msgs.append(m)
         if msgs or turns_by_thread.get(tid):
-            convs.append({
+            conv = {
                 'session_id': tid,
                 'source': 'deepseek-tasks-runtime',
                 'source_file': str(thf),
@@ -589,15 +617,26 @@ def _extract_tasks_runtime(runtime_dir):
                 'thread_metadata': th,
                 'turns': turns_by_thread.get(tid, []),
                 'messages': msgs,
-            })
+            }
+            if on_conversation is not None:
+                on_conversation(conv)
+            else:
+                convs.append(conv)
     return convs
 
 
 def extract_from_root(root, include_system=True, include_events=False,
-                      extra_metadata=None):
+                      extra_metadata=None, on_conversation=None):
     """Extract all sessions under one DeepSeek Harness root directory."""
     root = Path(root)
     conversations = []
+
+    def _emit(conv):
+        if on_conversation is not None:
+            on_conversation(conv)
+        else:
+            conversations.append(conv)
+
     ws_data, projcache = _load_dsh_storage_metadata(root)
 
     if extra_metadata is not None and (ws_data or projcache):
@@ -621,7 +660,13 @@ def extract_from_root(root, include_system=True, include_events=False,
             continue
         seen_files.add(key)
         try:
-            events = _read_jsonl_events(sf)
+            events = _read_jsonl_events(sf, as_list=False)
+            first = next(events, None)
+            if first is None:
+                continue
+            events = itertools.chain((first,), events)
+            if include_events:
+                events = list(events)
             conv = parse_dsh_session_events(
                 events,
                 source_file=sf,
@@ -630,13 +675,13 @@ def extract_from_root(root, include_system=True, include_events=False,
             )
             if conv:
                 _enrich_with_projcache(conv, ws_data, projcache)
-                conversations.append(conv)
+                _emit(conv)
         except Exception as e:
             print(f"  ⚠️  Error processing {sf}: {e}")
 
     runtime_dir = root / 'tasks' / 'runtime'
     if runtime_dir.is_dir():
-        conversations.extend(_extract_tasks_runtime(runtime_dir))
+        _extract_tasks_runtime(runtime_dir, on_conversation=_emit)
 
     return conversations
 
@@ -681,53 +726,75 @@ def main():
         print(f"   - {r}")
     print()
 
-    all_conversations = []
+    export_dir = resolve_export_dir('deepseekharness', args.export_dir)
     storage_records = []
+    run_dir = None
+    chats_dir = None
+    used_ids = set()
+    stats_total = 0
+    total_messages = 0
+    with_tools = 0
+    with_reasoning = 0
+    total_bytes = 0
+
+    def _stream_conv(conv):
+        nonlocal run_dir, chats_dir, stats_total, total_messages
+        nonlocal with_tools, with_reasoning, total_bytes
+        if run_dir is None:
+            run_dir, chats_dir = make_chats_run_dir(
+                'deepseekharness', export_dir=export_dir
+            )
+        idx = stats_total
+        msgs = conv.get('messages', [])
+        total_messages += len(msgs)
+        if any(m.get('tool_calls') or m.get('tool_results') for m in msgs):
+            with_tools += 1
+        if any(m.get('reasoning') for m in msgs):
+            with_reasoning += 1
+        _, chat_file, meta_file = write_chat_record(
+            chats_dir, conv, index=idx, used_ids=used_ids
+        )
+        stats_total += 1
+        total_bytes += chat_file.stat().st_size + meta_file.stat().st_size
+
     for r in roots:
         print(f"📂 Processing: {r}")
-        convs = extract_from_root(
+        before = stats_total
+        extract_from_root(
             r,
             include_system=not args.no_system,
             include_events=args.events,
             extra_metadata=storage_records,
+            on_conversation=_stream_conv,
         )
-        print(f"   ✅ {len(convs)} conversations")
-        all_conversations.extend(convs)
+        print(f"   ✅ {stats_total - before} conversations")
 
     print()
     print('=' * 80)
-    print(f"Total conversations: {len(all_conversations):,}")
-    if not all_conversations:
+    print(f"Total conversations: {stats_total:,}")
+    if stats_total == 0:
         print('No conversations found!')
         return
 
-    total_messages = sum(len(c.get('messages', [])) for c in all_conversations)
-    with_tools = sum(
-        1 for c in all_conversations
-        if any(m.get('tool_calls') or m.get('tool_results') for m in c.get('messages', []))
-    )
-    with_reasoning = sum(
-        1 for c in all_conversations
-        if any(m.get('reasoning') for m in c.get('messages', []))
-    )
     print(f"Total messages: {total_messages:,}")
     print(f"With tool calls: {with_tools:,}")
     print(f"With reasoning: {with_reasoning:,}")
     print()
 
-    export_dir = resolve_export_dir('deepseekharness', args.export_dir)
-    run_dir, chats_dir, written = write_chat_exports(
-        all_conversations,
-        'deepseekharness',
-        export_dir=export_dir,
-        db_metadata={'source': 'deepseek-harness', 'storages': storage_records} if storage_records else None,
-    )
-    total_bytes = sum(cf.stat().st_size + mf.stat().st_size for _, cf, mf in written)
-    print(f"✅ Saved {len(written)} chat(s) to: {chats_dir}")
+    if run_dir is None:
+        run_dir, chats_dir = make_chats_run_dir(
+            'deepseekharness', export_dir=export_dir
+        )
+
+    print(f"✅ Saved {stats_total} chat(s) to: {chats_dir}")
     print(f"   Size: {total_bytes / 1024 / 1024:.2f} MB")
     print('   Format: per-chat JSON + metadata.json')
     if storage_records:
-        print(f"   Storage metadata: {run_dir / 'db_metadata.json'}")
+        meta_path = write_json_file(
+            run_dir / 'db_metadata.json',
+            {'source': 'deepseek-harness', 'storages': storage_records},
+        )
+        print(f"   Storage metadata: {meta_path}")
 
 
 if __name__ == '__main__':

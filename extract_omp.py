@@ -3,6 +3,7 @@
 import argparse
 import os
 import sqlite3
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -31,6 +32,49 @@ _SAFE_AGENT_DB_TABLES = (
     'client_usage',
     'schema_version',
 )
+
+
+def _open_snapshot(db):
+    """Back up a live SQLite DB into a temp file on disk and return (conn, path).
+
+    backup() copies under a read transaction, so the snapshot cannot mix an old
+    main file with a rotated WAL. The caller owns the returned connection and
+    temp path and must close/unlink both in a finally block.
+    """
+    fd, path = tempfile.mkstemp(prefix='omp_snapshot_', suffix='.db')
+    os.close(fd)
+    src = None
+    snap = None
+    try:
+        src = sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)
+        src.execute('PRAGMA busy_timeout=10000')
+        snap = sqlite3.connect(path)
+        src.backup(snap)
+        snap.execute('PRAGMA query_only=ON')
+        snap.row_factory = sqlite3.Row
+    except BaseException:
+        if snap is not None:
+            snap.close()
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    else:
+        return snap, path
+    finally:
+        if src is not None:
+            src.close()
+
+
+def _close_snapshot(snap, path):
+    if snap is not None:
+        snap.close()
+    if path is not None:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def extract_agent_metadata(roots):
@@ -74,14 +118,9 @@ def extract_agent_metadata(roots):
 
         db = adir / 'agent.db'
         if db.is_file():
-            src = snap = None
+            snap = path = None
             try:
-                src = sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True)
-                snap = sqlite3.connect(':memory:')
-                src.backup(snap)
-                src.close()
-                src = None
-                snap.row_factory = sqlite3.Row
+                snap, path = _open_snapshot(db)
                 tables = {
                     r[0] for r in snap.execute(
                         "SELECT name FROM sqlite_master WHERE type='table'"
@@ -101,10 +140,7 @@ def extract_agent_metadata(roots):
             except (sqlite3.Error, OSError) as e:
                 rec['agent_db_error'] = str(e)
             finally:
-                if src is not None:
-                    src.close()
-                if snap is not None:
-                    snap.close()
+                _close_snapshot(snap, path)
 
         if len(rec) > 1:
             records.append(rec)
@@ -154,14 +190,9 @@ def extract_prompt_history(root, db_records=None):
     if not db.exists():
         return []
     rows = []
-    src = snap = None
+    snap = path = None
     try:
-        src = sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True)
-        snap = sqlite3.connect(':memory:')
-        src.backup(snap)
-        src.close()
-        src = None
-        snap.row_factory = sqlite3.Row
+        snap, path = _open_snapshot(db)
         tables = [r[0] for r in snap.execute("SELECT name FROM sqlite_master WHERE type='table'")]
         if 'history' in tables:
             for r in snap.execute('SELECT * FROM history'):
@@ -184,10 +215,7 @@ def extract_prompt_history(root, db_records=None):
     except (sqlite3.Error, OSError) as e:
         print(f'   ⚠️  history.db unreadable: {e}')
     finally:
-        if src is not None:
-            src.close()
-        if snap is not None:
-            snap.close()
+        _close_snapshot(snap, path)
     return rows
 
 

@@ -35,6 +35,7 @@ from extract_opencode import (
 )
 from extraction_helpers import (
     ensure_unicode_stdio,
+    iter_text_lossless,
     make_chats_run_dir,
     read_text_lossless,
     resolve_export_dir,
@@ -135,7 +136,7 @@ def _load_cli_state(state_dir):
     ph = sdir / 'prompt-history.jsonl'
     if ph.is_file():
         prompts = []
-        for line in read_text_lossless(ph).splitlines():
+        for line in iter_text_lossless(ph):
             s = line.strip()
             if not s:
                 continue
@@ -176,12 +177,12 @@ def extract_kilo_sqlite(db_path, include_events=False, raw_parts=False,
         tables = {
             r['name'] for r in cur.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
-            ).fetchall()
+            )
         }
 
         project_map = {}
         if 'project' in tables:
-            pcols = [r['name'] for r in cur.execute('PRAGMA table_info(project)').fetchall()]
+            pcols = [r['name'] for r in cur.execute('PRAGMA table_info(project)')]
             if 'id' in pcols:
                 for row in cur.execute(f"SELECT {', '.join(pcols)} FROM project"):
                     d = dict(row)
@@ -238,14 +239,11 @@ def extract_kilo_sqlite(db_path, include_events=False, raw_parts=False,
                 })
             return conversations
 
-        ses_cols = [r['name'] for r in cur.execute('PRAGMA table_info(session)').fetchall()]
+        ses_cols = [r['name'] for r in cur.execute('PRAGMA table_info(session)')]
         order_col = 'time_created' if 'time_created' in ses_cols else 'rowid'
-        sessions = cur.execute(
-            f"SELECT {', '.join(ses_cols)} FROM session ORDER BY {order_col}"
-        ).fetchall()
 
         part_cols = (
-            {r['name'] for r in cur.execute('PRAGMA table_info(part)').fetchall()}
+            {r['name'] for r in cur.execute('PRAGMA table_info(part)')}
             if 'part' in tables else set()
         )
         part_has_time = 'time_created' in part_cols
@@ -255,7 +253,12 @@ def extract_kilo_sqlite(db_path, include_events=False, raw_parts=False,
             'SELECT id, message_id, data FROM part WHERE session_id = ?'
         )
 
+        sessions = cur.execute(
+            f"SELECT {', '.join(ses_cols)} FROM session ORDER BY {order_col}"
+        )
+
         msg_cur = conn.cursor()
+        parts_cur = conn.cursor()
         ev_cur = conn.cursor() if (include_events and 'event' in tables) else None
         db_session_metas = []
 
@@ -265,19 +268,15 @@ def extract_kilo_sqlite(db_path, include_events=False, raw_parts=False,
             if not session_id:
                 continue
 
-            msg_cur.execute(
+            messages_raw = msg_cur.execute(
                 'SELECT id, session_id, time_created, data '
                 'FROM message WHERE session_id = ? ORDER BY time_created',
                 (session_id,),
             )
-            messages_raw = msg_cur.fetchall()
-            if not messages_raw:
-                continue
 
             parts_by_message = defaultdict(list)
             if 'part' in tables:
-                msg_cur.execute(part_sql, (session_id,))
-                parts_rows = msg_cur.fetchall()
+                parts_rows = list(parts_cur.execute(part_sql, (session_id,)))
                 if part_has_time and len(parts_rows) > 1:
                     parts_rows.sort(key=lambda r: (r['time_created'] or 0))
                 for p in parts_rows:
@@ -397,10 +396,10 @@ def extract_kilo_sqlite(db_path, include_events=False, raw_parts=False,
 
             if ev_cur is not None:
                 try:
-                    evs = ev_cur.execute(
+                    evs = list(ev_cur.execute(
                         'SELECT type, seq, data FROM event WHERE aggregate_id = ? ORDER BY seq',
                         (session_id,),
-                    ).fetchall()
+                    ))
                     if evs:
                         conv['events'] = [
                             {'type': e['type'], 'seq': e['seq'], 'data': _safe_json_loads(e['data'])}
@@ -652,7 +651,7 @@ def _extract_extension_metadata(ext_dir):
             kv = {}
             for k, v in cur.execute(
                 "SELECT key, value FROM ItemTable WHERE key LIKE 'kilocode%'"
-            ).fetchall():
+            ):
                 if 'secret' in k.lower() or 'token' in k.lower() or 'apikey' in k.lower():
                     continue
                 kv[k] = _safe_json_loads(v) if isinstance(v, (str, bytes)) else v
@@ -761,7 +760,6 @@ def main():
         if run_dir is None:
             run_dir, chats_dir = make_chats_run_dir('kilocode', export_dir=export_dir)
         idx = stats_total
-        stats_total += 1
         msgs = conv.get('messages', [])
         total_messages += len(msgs)
         if any(m.get('tool_calls') or m.get('tool_results') for m in msgs):
@@ -771,6 +769,7 @@ def main():
         _, chat_file, meta_file = write_chat_record(
             chats_dir, conv, index=idx, used_ids=used_ids
         )
+        stats_total += 1
         total_bytes += chat_file.stat().st_size + meta_file.stat().st_size
 
     for kind, loc in installations:

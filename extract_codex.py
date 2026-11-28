@@ -29,7 +29,7 @@ tracing, background-memory jobs and thread-goal state — NOT conversation text 
 so they are intentionally not treated as chat sources.
 """
 
-import io
+import itertools
 import json
 import os
 import platform
@@ -38,10 +38,10 @@ from pathlib import Path
 
 from extraction_helpers import (
     ensure_unicode_stdio,
+    iter_text_lossless,
     make_chats_run_dir,
     parse_export_dir_arg,
-    read_text_lossless,
-    write_chat_exports,
+    write_chat_record,
     write_json_file,
 )
 
@@ -229,11 +229,12 @@ def _attach_tool_calls(messages, calls):
     return False
 
 
-def extract_codex_session(session_file, thread_meta=None):
+def extract_codex_session(session_file, thread_meta=None, on_conversation=None):
     """Extract a conversation from a Codex rollout file.
 
     Returns a conversation dict, or None if the file has no extractable
-    conversation content.
+    conversation content. When *on_conversation* is supplied it is called
+    with the finished conversation before it is returned.
     """
     messages = []
     tool_results = []
@@ -256,250 +257,250 @@ def extract_codex_session(session_file, thread_meta=None):
         target_msg.setdefault('thoughts', []).extend(pending_reasoning)
         pending_reasoning = []
 
+    lines = iter_text_lossless(session_file)
     try:
-        fh = io.StringIO(read_text_lossless(session_file))
-    except OSError:
+        first_line = next(lines)
+    except (OSError, StopIteration):
         return None
 
-    with fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
+    for line in itertools.chain((first_line,), lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+
+        event_type = obj.get('type')
+        ts = obj.get('timestamp')
+
+        if event_type == 'session_meta':
+            payload = obj.get('payload') or {}
+            if isinstance(payload, dict):
+                session_meta.update(payload)
+                src = payload.get('source')
+                if isinstance(src, dict):
+                    spawn = ((src.get('subagent') or {}).get('thread_spawn') or {})
+                    if isinstance(spawn, dict) and spawn.get('parent_thread_id'):
+                        session_meta.setdefault('parent_thread_id', spawn['parent_thread_id'])
+            continue
+
+        if event_type == 'event_msg':
+            payload = obj.get('payload') or {}
+            if not isinstance(payload, dict):
                 continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
+            ptype = payload.get('type')
+
+            if ptype == 'user_message':
+                text = _content_from_parts(payload.get('message', '')).strip()
+                if text:
+                    msg = {
+                        'role': 'user',
+                        'content': text,
+                        'timestamp': ts,
+                    }
+                    if 'context' in payload:
+                        msg['context'] = payload['context']
+                    messages.append(msg)
+
+            elif ptype == 'agent_message':
+                text = _content_from_parts(payload.get('message', '')).strip()
+                if text:
+                    msg = {
+                        'role': 'assistant',
+                        'content': text,
+                        'timestamp': ts,
+                    }
+                    if 'model' in payload:
+                        msg['model'] = payload['model']
+                    elif 'model' in session_meta:
+                        msg['model'] = session_meta.get('model')
+                    if pending_tool_calls:
+                        if not _attach_tool_calls(messages, pending_tool_calls):
+                            msg['tool_calls'] = list(pending_tool_calls)
+                        pending_tool_calls.clear()
+                    flush_reasoning(msg)
+                    messages.append(msg)
+
+            elif ptype == 'agent_reasoning':
+                text = _norm_text(payload.get('message', '')).strip()
+                if text:
+                    pending_reasoning.append(text)
+
+            elif ptype == 'tool_use':
+                pending_tool_calls.append({
+                    'name': payload.get('tool'),
+                    'input': payload.get('input'),
+                    'call_id': payload.get('call_id'),
+                    'timestamp': ts,
+                })
+
+            elif ptype == 'tool_result':
+                result = {
+                    'type': 'tool_result',
+                    'tool': payload.get('tool'),
+                    'call_id': payload.get('call_id'),
+                    'output': payload.get('output'),
+                    'timestamp': ts,
+                }
+                tool_results.append(result)
+                out_text = _norm_text(payload.get('output', ''))
+                tmsg = {
+                    'role': 'tool',
+                    'tool_name': payload.get('tool'),
+                    'tool_call_id': payload.get('call_id'),
+                    'content': out_text,
+                    'status': 'success' if payload.get('status') != 'error' else 'error',
+                    'timestamp': ts,
+                }
+                messages.append(tmsg)
+
+            elif ptype == 'diff':
+                diffs.append({
+                    'type': 'diff',
+                    'file': payload.get('file'),
+                    'diff': payload.get('diff'),
+                    'timestamp': ts,
+                })
+
+            elif ptype == 'user_review':
+                text = _norm_text(payload.get('review', '')).strip()
+                if text:
+                    messages.append({
+                        'role': 'user',
+                        'content': text,
+                        'timestamp': ts,
+                        'kind': 'review',
+                    })
+
+            else:
+                event_records.append({
+                    'event_type': ptype,
+                    'timestamp': ts,
+                    'payload': payload,
+                })
+
+            continue
+
+        if event_type == 'response_item':
+            payload = obj.get('payload') or {}
+            if not isinstance(payload, dict):
                 continue
-            if not isinstance(obj, dict):
-                continue
+            rtype = payload.get('type')
 
-            event_type = obj.get('type')
-            ts = obj.get('timestamp')
-
-            if event_type == 'session_meta':
-                payload = obj.get('payload') or {}
-                if isinstance(payload, dict):
-                    session_meta.update(payload)
-                    src = payload.get('source')
-                    if isinstance(src, dict):
-                        spawn = ((src.get('subagent') or {}).get('thread_spawn') or {})
-                        if isinstance(spawn, dict) and spawn.get('parent_thread_id'):
-                            session_meta.setdefault('parent_thread_id', spawn['parent_thread_id'])
-                continue
-
-            if event_type == 'event_msg':
-                payload = obj.get('payload') or {}
-                if not isinstance(payload, dict):
-                    continue
-                ptype = payload.get('type')
-
-                if ptype == 'user_message':
-                    text = _content_from_parts(payload.get('message', '')).strip()
-                    if text:
-                        msg = {
-                            'role': 'user',
-                            'content': text,
-                            'timestamp': ts,
-                        }
-                        if 'context' in payload:
-                            msg['context'] = payload['context']
-                        messages.append(msg)
-
-                elif ptype == 'agent_message':
-                    text = _content_from_parts(payload.get('message', '')).strip()
-                    if text:
-                        msg = {
-                            'role': 'assistant',
-                            'content': text,
-                            'timestamp': ts,
-                        }
-                        if 'model' in payload:
-                            msg['model'] = payload['model']
-                        elif 'model' in session_meta:
-                            msg['model'] = session_meta.get('model')
-                        if pending_tool_calls:
-                            if not _attach_tool_calls(messages, pending_tool_calls):
-                                msg['tool_calls'] = list(pending_tool_calls)
-                            pending_tool_calls.clear()
+            if rtype == 'message':
+                text = _content_from_parts(payload.get('content')).strip()
+                role = payload.get('role', 'assistant')
+                if text or pending_reasoning or pending_tool_calls:
+                    msg = {
+                        'role': role,
+                        'content': text,
+                        'timestamp': ts,
+                    }
+                    model = payload.get('model') or session_meta.get('model')
+                    if model and role != 'user':
+                        msg['model'] = model
+                    if pending_tool_calls:
+                        if not _attach_tool_calls(messages, pending_tool_calls):
+                            msg['tool_calls'] = list(pending_tool_calls)
+                        pending_tool_calls.clear()
+                    if role == 'assistant':
                         flush_reasoning(msg)
-                        messages.append(msg)
+                    messages.append(msg)
 
-                elif ptype == 'agent_reasoning':
-                    text = _norm_text(payload.get('message', '')).strip()
-                    if text:
-                        pending_reasoning.append(text)
+            elif rtype == 'reasoning':
+                text = ''
+                summary = payload.get('summary')
+                if isinstance(summary, list):
+                    for part in summary:
+                        if isinstance(part, dict):
+                            text += _norm_text(part.get('text', ''))
+                if not text:
+                    text = _norm_text(payload.get('text', ''))
+                if text.strip():
+                    pending_reasoning.append(text.strip())
 
-                elif ptype == 'tool_use':
-                    pending_tool_calls.append({
-                        'name': payload.get('tool'),
-                        'input': payload.get('input'),
-                        'call_id': payload.get('call_id'),
-                        'timestamp': ts,
-                    })
+            elif rtype in ('function_call', 'custom_tool_call', 'local_shell_call', 'web_search_call'):
+                args = payload.get('arguments', payload.get('input', payload.get('action')))
+                pending_tool_calls.append({
+                    'type': rtype,
+                    'name': payload.get('name') or rtype,
+                    'arguments': args,
+                    'input': args,
+                    'call_id': payload.get('call_id') or payload.get('id'),
+                    'status': payload.get('status'),
+                    'timestamp': ts,
+                })
 
-                elif ptype == 'tool_result':
-                    result = {
-                        'type': 'tool_result',
-                        'tool': payload.get('tool'),
-                        'call_id': payload.get('call_id'),
-                        'output': payload.get('output'),
-                        'timestamp': ts,
-                    }
-                    tool_results.append(result)
-                    out_text = _norm_text(payload.get('output', ''))
-                    tmsg = {
-                        'role': 'tool',
-                        'tool_name': payload.get('tool'),
-                        'tool_call_id': payload.get('call_id'),
-                        'content': out_text,
-                        'status': 'success' if payload.get('status') != 'error' else 'error',
-                        'timestamp': ts,
-                    }
-                    messages.append(tmsg)
+            elif rtype in ('function_call_output', 'custom_tool_call_output'):
+                raw_out = payload.get('output', '')
+                out_text = _content_from_parts(raw_out) if isinstance(raw_out, list) else _norm_text(raw_out)
+                tmsg = {
+                    'role': 'tool',
+                    'tool_name': payload.get('name'),
+                    'tool_call_id': payload.get('call_id'),
+                    'content': out_text,
+                    'status': 'error' if payload.get('is_error') else 'success',
+                    'timestamp': ts,
+                }
+                messages.append(tmsg)
+                tool_results.append({
+                    'type': rtype,
+                    'tool': payload.get('name'),
+                    'call_id': payload.get('call_id'),
+                    'output': raw_out,
+                    'timestamp': ts,
+                })
 
-                elif ptype == 'diff':
-                    diffs.append({
-                        'type': 'diff',
-                        'file': payload.get('file'),
-                        'diff': payload.get('diff'),
-                        'timestamp': ts,
-                    })
+            continue
 
-                elif ptype == 'user_review':
-                    text = _norm_text(payload.get('review', '')).strip()
-                    if text:
-                        messages.append({
-                            'role': 'user',
-                            'content': text,
-                            'timestamp': ts,
-                            'kind': 'review',
-                        })
+        if event_type == 'meta':
+            payload = obj.get('payload') or {}
+            if isinstance(payload, dict):
+                op = payload.get('op')
+                if op == 'model_update' and payload.get('model') and \
+                        not session_meta.get('model'):
+                    session_meta['model'] = payload['model']
+            continue
 
-                else:
-                    event_records.append({
-                        'event_type': ptype,
-                        'timestamp': ts,
-                        'payload': payload,
-                    })
+        if event_type in ('token_count', 'token_usage_record'):
+            payload = obj.get('payload') or {}
+            if isinstance(payload, dict):
+                for k in ('tokens_in', 'tokens_out', 'cached_tokens_in',
+                          'context_window_size'):
+                    if k in payload:
+                        token_usage[k] = payload[k]
+                if event_type == 'token_usage_record':
+                    event_records.append({'type': event_type, 'timestamp': ts, 'payload': payload})
+            continue
 
-                continue
+        if event_type == 'turn_context':
+            payload = obj.get('payload') or {}
+            if isinstance(payload, dict):
+                turn_contexts.append({'timestamp': ts, **payload})
+                if payload.get('model') and not session_meta.get('model'):
+                    session_meta['model'] = payload['model']
+                for k in ('developer_instructions', 'user_instructions', 'base_instructions'):
+                    if payload.get(k) and not session_meta.get(k):
+                        session_meta[k] = payload[k]
+            continue
 
-            if event_type == 'response_item':
-                payload = obj.get('payload') or {}
-                if not isinstance(payload, dict):
-                    continue
-                rtype = payload.get('type')
+        if event_type == 'world_state':
+            payload = obj.get('payload') or {}
+            if isinstance(payload, dict):
+                world_states.append({'timestamp': ts, **payload})
+                cm = ((payload.get('state') or {}).get('collaboration_mode') or {})
+                if cm.get('model') and not session_meta.get('model'):
+                    session_meta['model'] = cm['model']
+            continue
 
-                if rtype == 'message':
-                    text = _content_from_parts(payload.get('content')).strip()
-                    role = payload.get('role', 'assistant')
-                    if text or pending_reasoning or pending_tool_calls:
-                        msg = {
-                            'role': role,
-                            'content': text,
-                            'timestamp': ts,
-                        }
-                        model = payload.get('model') or session_meta.get('model')
-                        if model and role != 'user':
-                            msg['model'] = model
-                        if pending_tool_calls:
-                            if not _attach_tool_calls(messages, pending_tool_calls):
-                                msg['tool_calls'] = list(pending_tool_calls)
-                            pending_tool_calls.clear()
-                        if role == 'assistant':
-                            flush_reasoning(msg)
-                        messages.append(msg)
-
-                elif rtype == 'reasoning':
-                    text = ''
-                    summary = payload.get('summary')
-                    if isinstance(summary, list):
-                        for part in summary:
-                            if isinstance(part, dict):
-                                text += _norm_text(part.get('text', ''))
-                    if not text:
-                        text = _norm_text(payload.get('text', ''))
-                    if text.strip():
-                        pending_reasoning.append(text.strip())
-
-                elif rtype in ('function_call', 'custom_tool_call', 'local_shell_call', 'web_search_call'):
-                    args = payload.get('arguments', payload.get('input', payload.get('action')))
-                    pending_tool_calls.append({
-                        'type': rtype,
-                        'name': payload.get('name') or rtype,
-                        'arguments': args,
-                        'input': args,
-                        'call_id': payload.get('call_id') or payload.get('id'),
-                        'status': payload.get('status'),
-                        'timestamp': ts,
-                    })
-
-                elif rtype in ('function_call_output', 'custom_tool_call_output'):
-                    raw_out = payload.get('output', '')
-                    out_text = _content_from_parts(raw_out) if isinstance(raw_out, list) else _norm_text(raw_out)
-                    tmsg = {
-                        'role': 'tool',
-                        'tool_name': payload.get('name'),
-                        'tool_call_id': payload.get('call_id'),
-                        'content': out_text,
-                        'status': 'error' if payload.get('is_error') else 'success',
-                        'timestamp': ts,
-                    }
-                    messages.append(tmsg)
-                    tool_results.append({
-                        'type': rtype,
-                        'tool': payload.get('name'),
-                        'call_id': payload.get('call_id'),
-                        'output': raw_out,
-                        'timestamp': ts,
-                    })
-
-                continue
-
-            if event_type == 'meta':
-                payload = obj.get('payload') or {}
-                if isinstance(payload, dict):
-                    op = payload.get('op')
-                    if op == 'model_update' and payload.get('model') and \
-                            not session_meta.get('model'):
-                        session_meta['model'] = payload['model']
-                continue
-
-            if event_type in ('token_count', 'token_usage_record'):
-                payload = obj.get('payload') or {}
-                if isinstance(payload, dict):
-                    for k in ('tokens_in', 'tokens_out', 'cached_tokens_in',
-                              'context_window_size'):
-                        if k in payload:
-                            token_usage[k] = payload[k]
-                    if event_type == 'token_usage_record':
-                        event_records.append({'type': event_type, 'timestamp': ts, 'payload': payload})
-                continue
-
-            if event_type == 'turn_context':
-                payload = obj.get('payload') or {}
-                if isinstance(payload, dict):
-                    turn_contexts.append({'timestamp': ts, **payload})
-                    if payload.get('model') and not session_meta.get('model'):
-                        session_meta['model'] = payload['model']
-                    for k in ('developer_instructions', 'user_instructions', 'base_instructions'):
-                        if payload.get(k) and not session_meta.get(k):
-                            session_meta[k] = payload[k]
-                continue
-
-            if event_type == 'world_state':
-                payload = obj.get('payload') or {}
-                if isinstance(payload, dict):
-                    world_states.append({'timestamp': ts, **payload})
-                    cm = ((payload.get('state') or {}).get('collaboration_mode') or {})
-                    if cm.get('model') and not session_meta.get('model'):
-                        session_meta['model'] = cm['model']
-                continue
-
-            if event_type == 'compacted':
-                payload = obj.get('payload') or {}
-                compactions.append({'timestamp': ts, 'payload': payload})
-                continue
+        if event_type == 'compacted':
+            payload = obj.get('payload') or {}
+            compactions.append({'timestamp': ts, 'payload': payload})
+            continue
 
     for m in reversed(messages):
         if m.get('role') == 'assistant':
@@ -575,6 +576,8 @@ def extract_codex_session(session_file, thread_meta=None):
     if event_records:
         conv['events'] = event_records
 
+    if on_conversation is not None:
+        on_conversation(conv)
     return conv
 
 
@@ -601,11 +604,40 @@ def main():
         print(f"   - {inst}")
     print()
 
-    all_conversations = []
     installation_stats = {}
     db_records = []
     seen_ids = set()
     merged = 0
+    run_dir = None
+    chats_dir = None
+    used_ids = set()
+
+    stats_total = 0
+    total_messages = 0
+    with_tools = 0
+    complete = 0
+    with_reasoning = 0
+    total_bytes = 0
+
+    def _stream_conv(conv):
+        nonlocal run_dir, chats_dir, stats_total, total_messages
+        nonlocal with_tools, complete, with_reasoning, total_bytes
+        if run_dir is None:
+            run_dir, chats_dir = make_chats_run_dir('codex', export_dir=export_dir)
+        idx = stats_total
+        msgs = conv.get('messages', [])
+        total_messages += len(msgs)
+        if conv.get('tool_results'):
+            with_tools += 1
+        if any(m['role'] == 'assistant' for m in msgs):
+            complete += 1
+        if any(m.get('thoughts') for m in msgs):
+            with_reasoning += 1
+        _, chat_file, meta_file = write_chat_record(
+            chats_dir, conv, index=idx, used_ids=used_ids
+        )
+        stats_total += 1
+        total_bytes += chat_file.stat().st_size + meta_file.stat().st_size
 
     for installation in installations:
         print(f"📂 Processing: {installation}")
@@ -613,7 +645,7 @@ def main():
         session_files = find_all_codex_sessions(installation, db_records=db_records)
         print(f"   Found {len(session_files)} session file(s)")
 
-        conversations = []
+        before = stats_total
         for session_file, thread_meta in session_files:
             conv = extract_codex_session(session_file, thread_meta)
             if not conv:
@@ -625,12 +657,12 @@ def main():
                     merged += 1
                     continue
                 seen_ids.add(sid)
-            conversations.append(conv)
+            _stream_conv(conv)
 
-        if conversations:
-            all_conversations.extend(conversations)
-            installation_stats[str(installation)] = len(conversations)
-            print(f"   ✅ {len(conversations)} conversations")
+        count = stats_total - before
+        if count:
+            installation_stats[str(installation)] = count
+            print(f"   ✅ {count} conversations")
         else:
             print(
                 "   ⚠️  No conversations found "
@@ -641,35 +673,24 @@ def main():
     print("=" * 80)
     print("EXTRACTION COMPLETE")
     print("=" * 80)
-    print(f"Total conversations: {len(all_conversations):,}")
+    print(f"Total conversations: {stats_total:,}")
     if merged:
         print(f"Duplicate sessions merged: {merged:,}")
 
-    if not all_conversations:
+    db_metadata = {'source': 'codex', 'databases': db_records} if db_records else None
+
+    if stats_total == 0:
         print()
         print("No conversations found!")
         print("Note: logs_2.sqlite / memories_*.sqlite / goals_*.sqlite only hold")
         print("debug tracing and background-job state — not chat text. Codex chat")
         print("history lives in sessions/YYYY/MM/DD/rollout-*.jsonl files.")
-        if db_records:
-            run_dir, _ = make_chats_run_dir('codex', export_dir=export_dir)
-            meta_path = write_json_file(run_dir / 'db_metadata.json', {
-                'source': 'codex',
-                'databases': db_records,
-            })
+        if db_metadata:
+            if run_dir is None:
+                run_dir, chats_dir = make_chats_run_dir('codex', export_dir=export_dir)
+            meta_path = write_json_file(run_dir / 'db_metadata.json', db_metadata)
             print(f"ℹ️  Saved thread index DB metadata to: {meta_path}")
         return
-
-    total_messages = sum(len(c['messages']) for c in all_conversations)
-    with_tools = sum(1 for c in all_conversations if c.get('tool_results'))
-    complete = sum(
-        1 for c in all_conversations
-        if any(m['role'] == 'assistant' for m in c['messages'])
-    )
-    with_reasoning = sum(
-        1 for c in all_conversations
-        if any(m.get('thoughts') for m in c['messages'])
-    )
 
     print(f"Complete conversations: {complete:,}")
     print(f"Total messages: {total_messages:,}")
@@ -682,18 +703,15 @@ def main():
         print(f"  {Path(inst).name:20} {count:5,} conversations")
     print()
 
-    run_dir, chats_dir, written = write_chat_exports(
-        all_conversations,
-        'codex',
-        export_dir=export_dir,
-        db_metadata={'source': 'codex', 'databases': db_records} if db_records else None,
-    )
-    total_bytes = sum(cf.stat().st_size + mf.stat().st_size for _, cf, mf in written)
-    print(f"✅ Saved {len(written)} chat(s) to: {chats_dir}")
+    if run_dir is None:
+        run_dir, chats_dir = make_chats_run_dir('codex', export_dir=export_dir)
+
+    print(f"✅ Saved {stats_total} chat(s) to: {chats_dir}")
     print(f"   Size: {total_bytes / 1024 / 1024:.2f} MB")
     print("   Format: per-chat JSON + metadata.json")
-    if db_records:
-        print(f"   DB metadata: {run_dir / 'db_metadata.json'}")
+    if db_metadata:
+        meta_path = write_json_file(run_dir / 'db_metadata.json', db_metadata)
+        print(f"   DB metadata: {meta_path}")
 
 
 if __name__ == '__main__':

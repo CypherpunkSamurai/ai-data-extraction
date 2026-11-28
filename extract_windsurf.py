@@ -14,9 +14,11 @@ from pathlib import Path
 
 from extraction_helpers import (
     ensure_unicode_stdio,
+    make_chats_run_dir,
     parse_export_dir_arg,
     read_text_lossless,
-    write_chat_exports,
+    write_chat_record,
+    write_json_file,
 )
 
 
@@ -58,10 +60,11 @@ def find_windsurf_installations():
     return list(set(locations))
 
 
-def extract_windsurf_chat(db_path, workspace_id, db_records=None):
+def extract_windsurf_chat(db_path, workspace_id, db_records=None, on_conversation=None):
     """Extract Windsurf chat conversations (similar to VSCode/Cursor format)"""
     conversations = []
     db_path = Path(db_path)
+    conn = None
 
     try:
         conn = sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True)
@@ -162,7 +165,10 @@ def extract_windsurf_chat(db_path, workspace_id, db_records=None):
                                     }
                                     if ws_meta:
                                         conv['workspace_metadata'] = ws_meta
-                                    conversations.append(conv)
+                                    if on_conversation is not None:
+                                        on_conversation(conv)
+                                    else:
+                                        conversations.append(conv)
 
                     break
 
@@ -179,35 +185,36 @@ def extract_windsurf_chat(db_path, workspace_id, db_records=None):
                 entry['workspace'] = ws_meta
             db_records.append(entry)
 
-        conn.close()
-
     except Exception:
         pass
+    finally:
+        if conn is not None:
+            conn.close()
 
     return conversations
 
 
-def extract_windsurf_agent(global_db_path, db_records=None):
+def extract_windsurf_agent(global_db_path, db_records=None, on_conversation=None):
     """Extract Windsurf agent/flow conversations"""
     conversations = []
     global_db_path = Path(global_db_path)
+    conn = None
 
     try:
         conn = sqlite3.connect(global_db_path.resolve().as_uri() + '?mode=ro', uri=True)
         cursor = conn.cursor()
 
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        tables = [row[0] for row in cursor.fetchall()]
+        tables = [row[0] for row in cursor.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )]
 
         agent_meta_rows = []
         if 'cursorDiskKV' in tables:
-            cursor.execute(
+            rows = cursor.execute(
                 "SELECT key, value FROM cursorDiskKV "
                 "WHERE key LIKE 'composerData:%' OR key LIKE 'agentData:%' OR key LIKE 'flowData:%'"
             )
-            results = cursor.fetchall()
-
-            for key, value in results:
+            for key, value in rows:
                 if not value:
                     continue
 
@@ -215,7 +222,10 @@ def extract_windsurf_agent(global_db_path, db_records=None):
                     data = json.loads(value)
                     conv = extract_agent_conversation(data, key)
                     if conv:
-                        conversations.append(conv)
+                        if on_conversation is not None:
+                            on_conversation(conv)
+                        else:
+                            conversations.append(conv)
                     if isinstance(data, dict):
                         extra = {k: v for k, v in data.items() if k != 'conversation'}
                         if extra:
@@ -224,13 +234,11 @@ def extract_windsurf_agent(global_db_path, db_records=None):
                     continue
 
         if 'ItemTable' in tables:
-            cursor.execute(
+            rows = cursor.execute(
                 "SELECT key, value FROM ItemTable "
                 "WHERE key LIKE '%agent%' OR key LIKE '%flow%' OR key LIKE '%cascade%'"
             )
-            results = cursor.fetchall()
-
-            for key, value in results:
+            for key, value in rows:
                 if not value:
                     continue
 
@@ -238,7 +246,10 @@ def extract_windsurf_agent(global_db_path, db_records=None):
                     data = json.loads(value)
                     conv = extract_agent_conversation(data, key)
                     if conv:
-                        conversations.append(conv)
+                        if on_conversation is not None:
+                            on_conversation(conv)
+                        else:
+                            conversations.append(conv)
                     if isinstance(data, dict):
                         extra = {k: v for k, v in data.items() if k != 'conversation'}
                         if extra:
@@ -253,10 +264,11 @@ def extract_windsurf_agent(global_db_path, db_records=None):
                 'items': agent_meta_rows,
             })
 
-        conn.close()
-
     except Exception:
         pass
+    finally:
+        if conn is not None:
+            conn.close()
 
     return conversations
 
@@ -361,9 +373,35 @@ def main():
         print(f"   - {inst}")
     print()
 
-    all_conversations = []
+    run_dir = None
+    chats_dir = None
+    used_ids = set()
     stats = defaultdict(int)
     db_records = []
+
+    total_convs = 0
+    total_messages = 0
+    with_code = 0
+    complete = 0
+    total_bytes = 0
+
+    def _stream_conv(conv):
+        nonlocal run_dir, chats_dir, total_convs, total_messages
+        nonlocal with_code, complete, total_bytes
+        if run_dir is None:
+            run_dir, chats_dir = make_chats_run_dir('windsurf', export_dir=export_dir)
+        msgs = conv.get('messages', [])
+        idx = total_convs
+        total_messages += len(msgs)
+        if conv.get('has_code_context'):
+            with_code += 1
+        if any(m.get('role') == 'assistant' for m in msgs):
+            complete += 1
+        _, chat_file, meta_file = write_chat_record(
+            chats_dir, conv, index=idx, used_ids=used_ids
+        )
+        total_convs += 1
+        total_bytes += chat_file.stat().st_size + meta_file.stat().st_size
 
     for installation in installations:
         print(f"📂 Processing: {installation}")
@@ -375,21 +413,25 @@ def main():
                 if workspace.is_dir():
                     db_file = workspace / 'state.vscdb'
                     if db_file.exists():
-                        convs = extract_windsurf_chat(
-                            db_file, workspace.name, db_records=db_records
+                        before = total_convs
+                        extract_windsurf_chat(
+                            db_file, workspace.name, db_records=db_records,
+                            on_conversation=_stream_conv,
                         )
-                        all_conversations.extend(convs)
-                        workspace_count += len(convs)
+                        workspace_count += total_convs - before
 
             print(f"   ✅ Chat mode: {workspace_count} conversations")
             stats['chat'] += workspace_count
 
         global_storage = installation / 'User/globalStorage/state.vscdb'
         if global_storage.exists():
-            convs = extract_windsurf_agent(global_storage, db_records=db_records)
-            all_conversations.extend(convs)
-            print(f"   ✅ Agent/Flow: {len(convs)} conversations")
-            stats['agent'] += len(convs)
+            before = total_convs
+            extract_windsurf_agent(
+                global_storage, db_records=db_records, on_conversation=_stream_conv
+            )
+            agent_count = total_convs - before
+            print(f"   ✅ Agent/Flow: {agent_count} conversations")
+            stats['agent'] += agent_count
         else:
             print("   ⚠️  No global storage found")
 
@@ -397,39 +439,32 @@ def main():
     print("=" * 80)
     print("EXTRACTION COMPLETE")
     print("=" * 80)
-    print(f"Total conversations: {len(all_conversations):,}")
+    print(f"Total conversations: {total_convs:,}")
     print(f"  Chat mode: {stats['chat']:,}")
     print(f"  Agent/Flow: {stats['agent']:,}")
 
-    if not all_conversations:
+    if total_convs == 0:
         print("No conversations found!")
         return
-
-    total_messages = sum(len(c['messages']) for c in all_conversations)
-    with_code = sum(1 for c in all_conversations if c.get('has_code_context'))
-    complete = sum(
-        1 for c in all_conversations
-        if any(m['role'] == 'assistant' for m in c['messages'])
-    )
 
     print(f"Complete conversations: {complete:,}")
     print(f"Total messages: {total_messages:,}")
     print(f"With code context: {with_code:,}")
     print()
 
-    run_dir, chats_dir, written = write_chat_exports(
-        all_conversations,
-        'windsurf',
-        export_dir=export_dir,
-        db_metadata={'source': 'windsurf', 'databases': db_records} if db_records else None,
-    )
-    total_bytes = sum(cf.stat().st_size + mf.stat().st_size for _, cf, mf in written)
-    print(f"✅ Saved {len(written)} chat(s) to: {chats_dir}")
+    if run_dir is None:
+        run_dir, chats_dir = make_chats_run_dir('windsurf', export_dir=export_dir)
+
+    print(f"✅ Saved {total_convs} chat(s) to: {chats_dir}")
     print(f"   Size: {total_bytes / 1024 / 1024:.2f} MB")
     print("   Format: per-chat JSON + metadata.json")
 
     if db_records:
-        print(f"   DB metadata: {run_dir / 'db_metadata.json'}")
+        meta_path = write_json_file(
+            run_dir / 'db_metadata.json',
+            {'source': 'windsurf', 'databases': db_records},
+        )
+        print(f"   DB metadata: {meta_path}")
 
 
 if __name__ == '__main__':

@@ -19,8 +19,10 @@ from pathlib import Path
 
 from extraction_helpers import (
     ensure_unicode_stdio,
+    make_chats_run_dir,
     parse_export_dir_arg,
-    write_chat_exports,
+    write_chat_record,
+    write_json_file,
 )
 
 
@@ -90,7 +92,7 @@ def has_code(messages):
     return False
 
 
-def extract_store(db_path, chat_id, db_records=None):
+def extract_store(db_path, chat_id, db_records=None, on_conversation=None):
     db_path = Path(db_path)
     try:
         conn = sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True)
@@ -129,6 +131,8 @@ def extract_store(db_path, chat_id, db_records=None):
         }
         if extra_meta:
             conv['store_metadata'] = extra_meta
+        if on_conversation is not None:
+            on_conversation(conv)
         return conv
     finally:
         conn.close()
@@ -145,52 +149,67 @@ def main():
         print('No ~/.cursor/chats found.')
         return
 
-    all_convs = []
+    run_dir = None
+    chats_dir = None
+    used_ids = set()
     db_records = []
+
+    total_convs = 0
+    total_msgs = 0
+    complete = 0
+    roles = defaultdict(int)
+    with_code = 0
+    total_bytes = 0
+
+    def _stream_conv(conv):
+        nonlocal run_dir, chats_dir, total_convs, total_msgs, complete
+        nonlocal with_code, total_bytes
+        if run_dir is None:
+            run_dir, chats_dir = make_chats_run_dir('cursor_cli', export_dir=export_dir)
+        msgs = conv.get('messages', [])
+        idx = total_convs
+        for m in msgs:
+            roles[m.get('role', '?')] += 1
+        total_msgs += len(msgs)
+        if any(m.get('role') == 'assistant' for m in msgs):
+            complete += 1
+        if conv.get('has_code_context'):
+            with_code += 1
+        _, chat_file, meta_file = write_chat_record(
+            chats_dir, conv, index=idx, used_ids=used_ids
+        )
+        total_convs += 1
+        total_bytes += chat_file.stat().st_size + meta_file.stat().st_size
+
     for root in roots:
         dbs = sorted(root.glob('*/*/store.db'))
         print(f'Scanning {root}: {len(dbs)} store.db files')
         for db in dbs:
             chat_id = db.parent.parent.name
-            conv = extract_store(db, chat_id, db_records=db_records)
-            if conv:
-                all_convs.append(conv)
+            extract_store(db, chat_id, db_records=db_records, on_conversation=_stream_conv)
 
-    if not all_convs:
+    if total_convs == 0:
         print('No conversations reconstructed.')
         return
 
-    roles = defaultdict(int)
-    for c in all_convs:
-        for m in c['messages']:
-            roles[m.get('role', '?')] += 1
-    total_msgs = sum(len(c['messages']) for c in all_convs)
-    complete = sum(
-        1 for c in all_convs
-        if any(m.get('role') == 'assistant' for m in c['messages'])
-    )
-
     print()
-    print(f'Total conversations: {len(all_convs):,}')
+    print(f'Total conversations: {total_convs:,}')
     print(f'Complete (has assistant): {complete:,}')
     print(f'Total messages: {total_msgs:,}')
     print(f'By role: {dict(roles)}')
-    print(
-        f'With code/tool context: '
-        f'{sum(1 for c in all_convs if c["has_code_context"]):,}'
-    )
+    print(f'With code/tool context: {with_code:,}')
 
-    run_dir, chats_dir, written = write_chat_exports(
-        all_convs,
-        'cursor_cli',
-        export_dir=export_dir,
-        db_metadata={'source': 'cursor-agent-cli', 'databases': db_records} if db_records else None,
-    )
-    total_bytes = sum(cf.stat().st_size + mf.stat().st_size for _, cf, mf in written)
-    print(f'\nSaved {len(written)} chat(s) to: {chats_dir} ({total_bytes / 1024 / 1024:.2f} MB)')
+    if run_dir is None:
+        run_dir, chats_dir = make_chats_run_dir('cursor_cli', export_dir=export_dir)
+
+    print(f'\nSaved {total_convs} chat(s) to: {chats_dir} ({total_bytes / 1024 / 1024:.2f} MB)')
 
     if db_records:
-        print(f'DB metadata: {run_dir / "db_metadata.json"}')
+        meta_path = write_json_file(
+            run_dir / 'db_metadata.json',
+            {'source': 'cursor-agent-cli', 'databases': db_records},
+        )
+        print(f'DB metadata: {meta_path}')
 
 
 if __name__ == '__main__':

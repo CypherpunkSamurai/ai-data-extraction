@@ -12,8 +12,10 @@ write.
 """
 
 import codecs
+import io
 import json
 import re
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -108,7 +110,71 @@ def decode_bytes_lossless(data, encoding=None):
 
 
 def read_text_lossless(path, encoding=None):
-    return decode_bytes_lossless(Path(path).read_bytes(), encoding=encoding)
+    with _open_read_retry(Path(path)) as f:
+        return decode_bytes_lossless(f.read(), encoding=encoding)
+
+
+def _sniff_encoding(head):
+    """Return the encoding implied by a file's leading bytes (or UTF-8)."""
+    for bom, enc in _BOMS:
+        if head.startswith(bom):
+            return enc
+    return 'utf-8'
+
+
+def _open_read_retry(path, retries=3):
+    """Open *path* for reading, retrying transient Windows share violations.
+
+    Another tool may briefly hold an exclusive handle on a live session file.
+    Retrying a few times (without threads) avoids crashing the whole run while
+    keeping the read strictly non-mutating.
+    """
+    for attempt in range(retries):
+        try:
+            return open(path, 'rb')
+        except (PermissionError, BlockingIOError):
+            if attempt == retries - 1:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+
+
+def iter_text_lossless(path, encoding=None):
+    """Yield decoded lines from *path* one at a time, streaming from disk.
+
+    Unlike :func:`read_text_lossless` this never holds the whole file in RAM.
+    BOM sniffing reads only a small prefix and ``TextIOWrapper`` decodes
+    incrementally, so UTF-16/UTF-32 sources work too. A partially written final
+    line may be yielded; JSONL consumers skip malformed records.
+    """
+    raw = _open_read_retry(Path(path))
+    try:
+        enc = encoding or _sniff_encoding(raw.read(4))
+        raw.seek(0)
+    except BaseException:
+        raw.close()
+        raise
+    with raw, io.TextIOWrapper(
+        raw, encoding=enc, errors='replace', newline=''
+    ) as fh:
+        for line in fh:
+            yield line
+
+
+def iter_jsonl_lossless(path, encoding=None):
+    """Yield parsed JSON objects from a JSONL file, streaming line by line.
+
+    Malformed or partially written records (common while the source tool is
+    actively appending) are skipped instead of crashing the extraction.
+    """
+    for line in iter_text_lossless(path, encoding=encoding):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        yield obj
 
 
 def default_export_dir(agent_id):

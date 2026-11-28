@@ -25,9 +25,11 @@ from pathlib import Path
 
 from extraction_helpers import (
     ensure_unicode_stdio,
+    make_chats_run_dir,
     parse_export_dir_arg,
     read_text_lossless,
-    write_chat_exports,
+    write_chat_record,
+    write_json_file,
 )
 
 
@@ -123,9 +125,11 @@ def _load_workspace_json(db_path):
         return None
 
 
-def extract_aiservice_conversations(db_path, workspace_id, db_records=None):
+def extract_aiservice_conversations(db_path, workspace_id, db_records=None,
+                                    on_conversation=None):
     """Extract OLD Cursor format (pre-v0.43) aiService prompts and generations"""
     conversations = []
+    conn = None
 
     try:
         conn = sqlite3.connect(Path(db_path).resolve().as_uri() + '?mode=ro', uri=True)
@@ -186,7 +190,10 @@ def extract_aiservice_conversations(db_path, workspace_id, db_records=None):
                     if model:
                         conv['model'] = model
 
-                    conversations.append(conv)
+                    if on_conversation is not None:
+                        on_conversation(conv)
+                    else:
+                        conversations.append(conv)
 
             if db_records is not None:
                 db_records.append({
@@ -197,16 +204,20 @@ def extract_aiservice_conversations(db_path, workspace_id, db_records=None):
                     'generations_count': len(generations),
                 })
 
-        conn.close()
     except Exception:
         pass
+    finally:
+        if conn is not None:
+            conn.close()
 
     return conversations
 
 
-def extract_workspace_composers(db_path, workspace_id, db_records=None):
+def extract_workspace_composers(db_path, workspace_id, db_records=None,
+                                on_conversation=None):
     """Extract workspace-specific composer data (pre-migration to global storage)"""
     conversations = []
+    conn = None
 
     try:
         conn = sqlite3.connect(Path(db_path).resolve().as_uri() + '?mode=ro', uri=True)
@@ -307,7 +318,7 @@ def extract_workspace_composers(db_path, workspace_id, db_records=None):
                                     if model and not msg.get('model'):
                                         msg['model'] = model
 
-                            conversations.append({
+                            conv = {
                                 'messages': messages,
                                 'source': 'cursor-workspace-composer',
                                 'composer_id': composer_data.get('composerId'),
@@ -316,7 +327,11 @@ def extract_workspace_composers(db_path, workspace_id, db_records=None):
                                 'model': model,
                                 'has_code_context': len(code_contexts) > 0,
                                 'has_diffs': len(diffs) > 0,
-                            })
+                            }
+                            if on_conversation is not None:
+                                on_conversation(conv)
+                            else:
+                                conversations.append(conv)
 
                 if db_records is not None and composer_metas:
                     db_records.append({
@@ -327,16 +342,19 @@ def extract_workspace_composers(db_path, workspace_id, db_records=None):
                         'composers': composer_metas,
                     })
 
-        conn.close()
     except Exception:
         pass
+    finally:
+        if conn is not None:
+            conn.close()
 
     return conversations
 
 
-def extract_chat_mode(db_path, workspace_id, db_records=None):
+def extract_chat_mode(db_path, workspace_id, db_records=None, on_conversation=None):
     """Extract Chat mode conversations"""
     conversations = []
+    conn = None
 
     try:
         conn = sqlite3.connect(Path(db_path).resolve().as_uri() + '?mode=ro', uri=True)
@@ -385,7 +403,7 @@ def extract_chat_mode(db_path, workspace_id, db_records=None):
                             messages.append(msg)
 
                         if messages:
-                            conversations.append({
+                            conv = {
                                 'messages': messages,
                                 'source': 'cursor-chat',
                                 'chat_title': tab.get('chatTitle'),
@@ -393,7 +411,11 @@ def extract_chat_mode(db_path, workspace_id, db_records=None):
                                 'workspace_id': workspace_id,
                                 'has_code_context': len(code_context) > 0,
                                 'has_diffs': len(suggested_diffs) > 0,
-                            })
+                            }
+                            if on_conversation is not None:
+                                on_conversation(conv)
+                            else:
+                                conversations.append(conv)
 
             if db_records is not None and tab_metas:
                 db_records.append({
@@ -404,9 +426,11 @@ def extract_chat_mode(db_path, workspace_id, db_records=None):
                     'tabs': tab_metas,
                 })
 
-        conn.close()
     except Exception:
         pass
+    finally:
+        if conn is not None:
+            conn.close()
 
     return conversations
 
@@ -416,12 +440,12 @@ def extract_bubbles_for_composer(cursor, composer_id):
     bubbles = []
 
     try:
-        cursor.execute(
+        rows = cursor.execute(
             "SELECT key, value FROM cursorDiskKV WHERE key >= ? AND key < ? ORDER BY rowid",
             (f'bubbleId:{composer_id}:', f'bubbleId:{composer_id};'),
         )
 
-        for key, value in cursor.fetchall():
+        for key, value in rows:
             if not value:
                 continue
 
@@ -483,9 +507,10 @@ def extract_bubbles_for_composer(cursor, composer_id):
     return bubbles
 
 
-def extract_global_composers(global_db_path, db_records=None):
+def extract_global_composers(global_db_path, db_records=None, on_conversation=None):
     """Extract global composer data (both inline and separate storage)"""
     conversations = []
+    conn = None
 
     try:
         conn = sqlite3.connect(Path(global_db_path).resolve().as_uri() + '?mode=ro', uri=True)
@@ -568,7 +593,7 @@ def extract_global_composers(global_db_path, db_records=None):
                             if model and not msg.get('model'):
                                 msg['model'] = model
 
-                    conversations.append({
+                    conv = {
                         'messages': messages,
                         'source': 'cursor-global-composer',
                         'composer_id': composer_id,
@@ -581,7 +606,11 @@ def extract_global_composers(global_db_path, db_records=None):
                         'has_code_context': len(code_contexts) > 0,
                         'has_diffs': len(diffs) > 0,
                         'storage_type': 'inline' if inline_conversation else 'separate',
-                    })
+                    }
+                    if on_conversation is not None:
+                        on_conversation(conv)
+                    else:
+                        conversations.append(conv)
 
             except (json.JSONDecodeError, KeyError):
                 continue
@@ -593,9 +622,11 @@ def extract_global_composers(global_db_path, db_records=None):
                 'composers': composer_metas,
             })
 
-        conn.close()
     except Exception as e:
         print(f"Error extracting global composers: {e}")
+    finally:
+        if conn is not None:
+            conn.close()
 
     return conversations
 
@@ -618,9 +649,38 @@ def main():
         print(f"   - {inst}")
     print()
 
-    all_conversations = []
+    run_dir = None
+    chats_dir = None
+    used_ids = set()
     stats = defaultdict(int)
     db_records = []
+
+    total_convs = 0
+    total_messages = 0
+    with_code = 0
+    with_diffs = 0
+    complete = 0
+    total_bytes = 0
+
+    def _stream_conv(conv):
+        nonlocal run_dir, chats_dir, total_convs, total_messages
+        nonlocal with_code, with_diffs, complete, total_bytes
+        if run_dir is None:
+            run_dir, chats_dir = make_chats_run_dir('cursor', export_dir=export_dir)
+        msgs = conv.get('messages', [])
+        idx = total_convs
+        total_messages += len(msgs)
+        if conv.get('has_code_context'):
+            with_code += 1
+        if conv.get('has_diffs'):
+            with_diffs += 1
+        if any(m.get('role') == 'assistant' for m in msgs):
+            complete += 1
+        _, chat_file, meta_file = write_chat_record(
+            chats_dir, conv, index=idx, used_ids=used_ids
+        )
+        total_convs += 1
+        total_bytes += chat_file.stat().st_size + meta_file.stat().st_size
 
     for installation in installations:
         print(f"📂 Processing: {installation}")
@@ -635,23 +695,26 @@ def main():
                 if workspace.is_dir() and workspace.name != 'ext-dev':
                     db_file = workspace / 'state.vscdb'
                     if db_file.exists():
-                        convs = extract_aiservice_conversations(
-                            db_file, workspace.name, db_records=db_records
+                        before = total_convs
+                        extract_aiservice_conversations(
+                            db_file, workspace.name, db_records=db_records,
+                            on_conversation=_stream_conv,
                         )
-                        all_conversations.extend(convs)
-                        aiservice_count += len(convs)
+                        aiservice_count += total_convs - before
 
-                        convs = extract_workspace_composers(
-                            db_file, workspace.name, db_records=db_records
+                        before = total_convs
+                        extract_workspace_composers(
+                            db_file, workspace.name, db_records=db_records,
+                            on_conversation=_stream_conv,
                         )
-                        all_conversations.extend(convs)
-                        workspace_composer_count += len(convs)
+                        workspace_composer_count += total_convs - before
 
-                        convs = extract_chat_mode(
-                            db_file, workspace.name, db_records=db_records
+                        before = total_convs
+                        extract_chat_mode(
+                            db_file, workspace.name, db_records=db_records,
+                            on_conversation=_stream_conv,
                         )
-                        all_conversations.extend(convs)
-                        chat_count += len(convs)
+                        chat_count += total_convs - before
 
             print(f"   ✅ aiService (old format): {aiservice_count} conversations")
             print(f"   ✅ Workspace composers: {workspace_composer_count} conversations")
@@ -662,17 +725,28 @@ def main():
 
         global_storage = installation / 'User/globalStorage/state.vscdb'
         if global_storage.exists():
-            convs = extract_global_composers(global_storage, db_records=db_records)
-            all_conversations.extend(convs)
+            before = total_convs
+            inline_count = 0
+            separate_count = 0
 
-            inline_count = sum(1 for c in convs if c.get('storage_type') == 'inline')
-            separate_count = sum(1 for c in convs if c.get('storage_type') == 'separate')
+            def _stream_global(conv):
+                nonlocal inline_count, separate_count
+                if conv.get('storage_type') == 'inline':
+                    inline_count += 1
+                elif conv.get('storage_type') == 'separate':
+                    separate_count += 1
+                _stream_conv(conv)
 
-            print(f"   ✅ Global composers: {len(convs)} conversations")
+            extract_global_composers(
+                global_storage, db_records=db_records, on_conversation=_stream_global
+            )
+            global_count = total_convs - before
+
+            print(f"   ✅ Global composers: {global_count} conversations")
             print(f"      - Inline storage: {inline_count}")
             print(f"      - Separate storage: {separate_count}")
 
-            stats['global_composer'] += len(convs)
+            stats['global_composer'] += global_count
         else:
             print("   ⚠️  No global storage found")
 
@@ -680,23 +754,15 @@ def main():
     print("=" * 80)
     print("ULTIMATE EXTRACTION COMPLETE")
     print("=" * 80)
-    print(f"Total conversations: {len(all_conversations):,}")
+    print(f"Total conversations: {total_convs:,}")
     print(f"  aiService (v0.2-v0.43): {stats['aiservice']:,}")
     print(f"  Workspace composers (v0.43-v1.x): {stats['workspace_composer']:,}")
     print(f"  Global composers (v1.x-v2.0+): {stats['global_composer']:,}")
     print(f"  Chat mode (v0.x-v1.x): {stats['chat']:,}")
 
-    if not all_conversations:
+    if total_convs == 0:
         print("No conversations found!")
         return
-
-    total_messages = sum(len(c['messages']) for c in all_conversations)
-    with_code = sum(1 for c in all_conversations if c.get('has_code_context'))
-    with_diffs = sum(1 for c in all_conversations if c.get('has_diffs'))
-    complete = sum(
-        1 for c in all_conversations
-        if any(m['role'] == 'assistant' for m in c['messages'])
-    )
 
     print(f"\nComplete conversations: {complete:,}")
     print(f"Total messages: {total_messages:,}")
@@ -704,20 +770,19 @@ def main():
     print(f"With diffs: {with_diffs:,}")
     print()
 
-    run_dir, chats_dir, written = write_chat_exports(
-        all_conversations,
-        'cursor',
-        export_dir=export_dir,
-        db_metadata={'source': 'cursor', 'databases': db_records} if db_records else None,
-    )
+    if run_dir is None:
+        run_dir, chats_dir = make_chats_run_dir('cursor', export_dir=export_dir)
 
-    total_bytes = sum(cf.stat().st_size + mf.stat().st_size for _, cf, mf in written)
-    print(f"✅ Saved {len(written)} chat(s) to: {chats_dir}")
+    print(f"✅ Saved {total_convs} chat(s) to: {chats_dir}")
     print(f"   Size: {total_bytes / 1024 / 1024:.2f} MB")
     print("   Format: per-chat JSON + metadata.json")
 
     if db_records:
-        print(f"   DB metadata: {run_dir / 'db_metadata.json'}")
+        meta_path = write_json_file(
+            run_dir / 'db_metadata.json',
+            {'source': 'cursor', 'databases': db_records},
+        )
+        print(f"   DB metadata: {meta_path}")
 
 
 if __name__ == '__main__':

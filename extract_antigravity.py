@@ -38,6 +38,7 @@ import sqlite3
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -527,15 +528,16 @@ def launch_server(store_path, ls_binary=None, verbose=True):
         "--app_data_dir", Path(store_path).name,
     ]
 
-    # Capture the LS log so we can parse the advertised ports.
+    # Capture the LS log in the system temp dir, never in the live source
+    # datastore (the extractor must not write into the files it reads).
     log_path = None
+    ls_log = None
     try:
-        ddir = _daemon_dir(store_path)
-        ddir.mkdir(parents=True, exist_ok=True)
-        log_path = str(ddir / f'ls_{os.getpid()}.standalone.log')
+        fd, log_path = tempfile.mkstemp(prefix='antigravity_ls_', suffix='.log')
+        ls_log = os.fdopen(fd, 'wb')
     except OSError:
         log_path = None
-    ls_log = open(log_path, 'wb') if log_path else None
+        ls_log = None
 
     try:
         # stdin=DEVNULL mirrors the official app, which closes the child's
@@ -558,6 +560,11 @@ def launch_server(store_path, ls_binary=None, verbose=True):
             print(f"  ⚠️  Could not launch language server: {e}")
         if ls_log:
             ls_log.close()
+        if log_path:
+            try:
+                Path(log_path).unlink(missing_ok=True)
+            except OSError:
+                pass
         return None, None, None
 
     if verbose:
@@ -573,16 +580,15 @@ def launch_server(store_path, ls_binary=None, verbose=True):
             # 1. Parse the advertised ports from the LS log.
             if log_path is not None:
                 try:
-                    with open(log_path, 'r', encoding='utf-8',
-                              errors='replace') as fh:
-                        log_text = fh.read()
+                    from extraction_helpers import iter_text_lossless
+                    for line in iter_text_lossless(log_path):
+                        for m in port_re.finditer(line):
+                            p = int(m.group(1))
+                            # Prefer the HTTP port (no TLS/CSRF, like the Go tool).
+                            if m.group(2) == 'HTTP' and port is None:
+                                port = p
                 except OSError:
-                    log_text = ''
-                for m in port_re.finditer(log_text):
-                    p = int(m.group(1))
-                    # Prefer the HTTP port (no TLS/CSRF needed, like the Go tool).
-                    if m.group(2) == 'HTTP' and port is None:
-                        port = p
+                    pass
 
             # 2. Also accept a discovery file written for our pid, if any.
             if port is None:
@@ -598,6 +604,11 @@ def launch_server(store_path, ls_binary=None, verbose=True):
                 if is_server_alive(port, timeout=5):
                     if verbose:
                         print(f"  ✅ Language server ready on port {port}")
+                    if log_path:
+                        try:
+                            Path(log_path).unlink(missing_ok=True)
+                        except OSError:
+                            pass  # child still holds the handle on Windows
                     return port, csrf, proc
                 port = None  # not ready yet; keep waiting
 
@@ -1709,13 +1720,11 @@ def _load_summaries_sqlite(db_path, store_name, db_records=None,
         ]
         sel_cols = [c for c in cols if c != 'raw_summary']
         has_raw = 'raw_summary' in cols
-        rows = conn.execute(
-            f"SELECT {', '.join(cols)} FROM conversation_summaries"
-        ).fetchall()
-
         recorded_rows = []
         target_name = store_name.lower()
-        for row in rows:
+        for row in conn.execute(
+            f"SELECT {', '.join(cols)} FROM conversation_summaries"
+        ):
             rd = dict(row)
             app_dir = (rd.get('app_data_dir') or '').strip()
             app_lower = Path(app_dir).name.lower() if app_dir else ''
@@ -1769,12 +1778,11 @@ def _load_summaries_sqlite(db_path, store_name, db_records=None,
                 summaries[cid] = summary
 
         if 'conversations_fts' in tables:
-            fts_rows = conn.execute(
+            for fr in conn.execute(
                 "SELECT conversation_id, chunk_index, title, workspace, project, "
                 "user_body, agent_body FROM conversations_fts "
                 "ORDER BY conversation_id, chunk_index"
-            ).fetchall()
-            for fr in fts_rows:
+            ):
                 cid = fr['conversation_id']
                 if cid:
                     fts_chunks[cid].append({
@@ -1810,94 +1818,101 @@ def _load_brain_transcript(brain_conv_dir, level=FieldLevel.FULL):
     logs_dir = Path(brain_conv_dir) / '.system_generated' / 'logs'
     if not logs_dir.is_dir():
         return None
-    from extraction_helpers import read_text_lossless
+    from extraction_helpers import iter_text_lossless
 
-    lines = []
+    messages = []
+
+    def _consume(lines):
+        """Parse one JSONL stream; return True if it yielded any line."""
+        parsed = []
+        saw_line = False
+        for raw_line in lines:
+            saw_line = True
+            s = raw_line.strip()
+            if not s:
+                continue
+            try:
+                entry = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+
+            src = entry.get('source', '')
+            stype = entry.get('type', '')
+            full_step_type = f'CORTEX_STEP_TYPE_{stype}' if stype and not stype.startswith('CORTEX_') else stype
+
+            if src == 'SYSTEM' or stype in ('CHECKPOINT', 'CONVERSATION_HISTORY', 'KNOWLEDGE_ARTIFACTS', 'EPHEMERAL_MESSAGE'):
+                if level != FieldLevel.FULL and (
+                    full_step_type in _SYSTEM_STEP_TYPES or src == 'SYSTEM'
+                ):
+                    continue
+                role = 'system'
+            elif src == 'USER_EXPLICIT' or stype == 'USER_INPUT':
+                role = 'user'
+            else:
+                role = 'assistant'
+
+            content = entry.get('content')
+            if not isinstance(content, str):
+                content = '' if content is None else str(content)
+            thinking = entry.get('thinking') if level != FieldLevel.DEFAULT else None
+            tool_calls = entry.get('tool_calls') if level != FieldLevel.DEFAULT else None
+
+            if not content.strip() and not thinking and not tool_calls:
+                continue
+
+            msg = {
+                'role': role,
+                'content': content,
+                'step_type': stype or None,
+                'source': src or None,
+            }
+            if entry.get('step_index') is not None:
+                msg['step_index'] = entry['step_index']
+            if entry.get('created_at'):
+                msg['created_at'] = entry['created_at']
+            if entry.get('status'):
+                msg['status'] = entry['status']
+            if thinking:
+                msg['thinking'] = thinking
+            if tool_calls:
+                msg['tool_calls'] = tool_calls
+            for opt_key in (
+                'model', 'input_tokens', 'output_tokens', 'cache_read_tokens',
+                'exit_code', 'error', 'tool_name', 'tool_results',
+                'subagent_conversation_id', 'subagent_role', 'subagent_prompt',
+                'step_payload',
+            ):
+                if level != FieldLevel.DEFAULT and entry.get(opt_key) is not None:
+                    msg[opt_key] = entry[opt_key]
+            parsed.append(msg)
+        messages.extend(parsed)
+        return saw_line
+
+    had_lines = False
     for cand in (logs_dir / 'transcript_full.jsonl', logs_dir / 'transcript.jsonl'):
         if cand.is_file():
             try:
-                lines = read_text_lossless(cand).splitlines()
-                if lines:
+                had_lines = _consume(iter_text_lossless(cand))
+                if had_lines:
                     break
             except OSError:
                 continue
 
-    if not lines:
+    if not had_lines:
         for chunk_dir_name in ('transcript_full', 'transcript'):
             cdir = logs_dir / 'chunks' / chunk_dir_name
             if cdir.is_dir():
+                had_chunk_lines = False
                 for cf in sorted(cdir.glob('*.jsonl')):
                     try:
-                        lines.extend(read_text_lossless(cf).splitlines())
+                        if _consume(iter_text_lossless(cf)):
+                            had_chunk_lines = True
                     except OSError:
                         continue
-                if lines:
+                if had_chunk_lines:
                     break
-
-    if not lines:
-        return None
-
-    messages = []
-    for raw_line in lines:
-        s = raw_line.strip()
-        if not s:
-            continue
-        try:
-            entry = json.loads(s)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(entry, dict):
-            continue
-
-        src = entry.get('source', '')
-        stype = entry.get('type', '')
-        full_step_type = f'CORTEX_STEP_TYPE_{stype}' if stype and not stype.startswith('CORTEX_') else stype
-
-        if src == 'SYSTEM' or stype in ('CHECKPOINT', 'CONVERSATION_HISTORY', 'KNOWLEDGE_ARTIFACTS', 'EPHEMERAL_MESSAGE'):
-            if level != FieldLevel.FULL and (
-                full_step_type in _SYSTEM_STEP_TYPES or src == 'SYSTEM'
-            ):
-                continue
-            role = 'system'
-        elif src == 'USER_EXPLICIT' or stype == 'USER_INPUT':
-            role = 'user'
-        else:
-            role = 'assistant'
-
-        content = entry.get('content')
-        if not isinstance(content, str):
-            content = '' if content is None else str(content)
-        thinking = entry.get('thinking') if level != FieldLevel.DEFAULT else None
-        tool_calls = entry.get('tool_calls') if level != FieldLevel.DEFAULT else None
-
-        if not content.strip() and not thinking and not tool_calls:
-            continue
-
-        msg = {
-            'role': role,
-            'content': content,
-            'step_type': stype or None,
-            'source': src or None,
-        }
-        if entry.get('step_index') is not None:
-            msg['step_index'] = entry['step_index']
-        if entry.get('created_at'):
-            msg['created_at'] = entry['created_at']
-        if entry.get('status'):
-            msg['status'] = entry['status']
-        if thinking:
-            msg['thinking'] = thinking
-        if tool_calls:
-            msg['tool_calls'] = tool_calls
-        for opt_key in (
-            'model', 'input_tokens', 'output_tokens', 'cache_read_tokens',
-            'exit_code', 'error', 'tool_name', 'tool_results',
-            'subagent_conversation_id', 'subagent_role', 'subagent_prompt',
-            'step_payload',
-        ):
-            if level != FieldLevel.DEFAULT and entry.get(opt_key) is not None:
-                msg[opt_key] = entry[opt_key]
-        messages.append(msg)
 
     return messages or None
 
@@ -1931,8 +1946,8 @@ def _load_history_jsonl(history_file):
     if not hp.is_file():
         return entries, by_conv
     try:
-        from extraction_helpers import read_text_lossless
-        for line in read_text_lossless(hp).splitlines():
+        from extraction_helpers import iter_text_lossless
+        for line in iter_text_lossless(hp):
             s = line.strip()
             if not s:
                 continue
@@ -2123,7 +2138,8 @@ def resolve_placeholder_models(api_messages, catalog):
 def extract_antigravity_store(store_path, port=None, csrf_token=None,
                               use_api=True, level=FieldLevel.FULL,
                               verbose=False, host='127.0.0.1',
-                              db_records=None, history_records=None):
+                              db_records=None, history_records=None,
+                              on_conversation=None):
     """Extract one Antigravity datastore (IDE, 2.0, backup, or agy CLI).
 
     Sources used in priority order per conversation:
@@ -2133,7 +2149,9 @@ def extract_antigravity_store(store_path, port=None, csrf_token=None,
       4. Protobuf summary indexes (agyhub_summaries_proto.pb, jetbox_summaries_proto.pb)
          and brain artifacts / annotations / implicit traces.
 
-    Returns (conversations, implicit_conversations, stats).
+    Returns (conversations, implicit_conversations, stats). When
+    on_conversation is given, each record is handed to it as soon as it is
+    built (streaming) and the two returned lists are empty.
     """
     ag = Path(store_path)
     if not ag.is_dir():
@@ -2441,14 +2459,18 @@ def extract_antigravity_store(store_path, port=None, csrf_token=None,
             conv['brain_artifacts'] = artifacts
             stats['brain_artifacts'] += len(artifacts)
 
-        conversations.append(conv)
+        if on_conversation is not None:
+            on_conversation(conv)
+        else:
+            conversations.append(conv)
 
     # --- Implicit (background/unsaved) conversations — encrypted bodies ---
     implicit = []
+    implicit_count = 0
     if implicit_dir.is_dir():
         for pb in sorted(implicit_dir.glob('*.pb')):
             st = pb.stat()
-            implicit.append({
+            rec = {
                 'source': 'antigravity-implicit',
                 'surface': surface,
                 'source_format': 'antigravity-protobuf',
@@ -2462,8 +2484,13 @@ def extract_antigravity_store(store_path, port=None, csrf_token=None,
                     st.st_mtime, tz=timezone.utc
                 ).isoformat().replace('+00:00', 'Z'),
                 'note': 'Implicit/background conversation; body encrypted.',
-            })
-        stats['implicit'] = len(implicit)
+            }
+            implicit_count += 1
+            if on_conversation is not None:
+                on_conversation(rec)
+            else:
+                implicit.append(rec)
+        stats['implicit'] = implicit_count
 
     return conversations, implicit, stats
 
@@ -2522,12 +2549,51 @@ def main():
         print(f"   - {label} [{surface}]: {path}")
     print()
 
-    all_records = []
+    # Save: per-chat JSON + metadata.json under <export_dir>/<readable_time>/chats/
+    from extraction_helpers import (
+        make_chats_run_dir,
+        resolve_export_dir,
+        write_chat_record,
+        write_json_file,
+    )
+    export_dir = resolve_export_dir('antigravity', arg_export_dir)
+
     db_records = []
     history_records = []
     per_store = {}
     launched_procs = []
     warned_missing_ls = False
+    run_dir = None
+    chats_dir = None
+    used_ids = set()
+    records_total = 0
+    convs_total = 0
+    implicit_total = 0
+    total_bytes = 0
+    current_label = None
+    current_path = None
+
+    def _stream_conv(conv):
+        """Write one chat as soon as it is extracted (no record accumulation)."""
+        nonlocal run_dir, chats_dir, records_total, convs_total
+        nonlocal implicit_total, total_bytes
+        if run_dir is None:
+            run_dir, chats_dir = make_chats_run_dir(
+                'antigravity', export_dir=export_dir
+            )
+        conv['datastore'] = current_label
+        conv['installation'] = str(current_path)
+        idx = records_total
+        implicit = conv.get('source') == 'antigravity-implicit'
+        _, chat_file, meta_file = write_chat_record(
+            chats_dir, conv, index=idx, used_ids=used_ids
+        )
+        records_total += 1
+        if implicit:
+            implicit_total += 1
+        else:
+            convs_total += 1
+        total_bytes += chat_file.stat().st_size + meta_file.stat().st_size
 
     try:
         for idx, (label, path) in enumerate(datastores):
@@ -2548,7 +2614,10 @@ def main():
                 elif port is None:
                     warned_missing_ls = True
 
-            convs, implicit, stats = extract_antigravity_store(
+            current_label = label
+            current_path = path
+            before_convs, before_implicit = convs_total, implicit_total
+            _convs, _implicit, stats = extract_antigravity_store(
                 path,
                 port=port,
                 csrf_token=csrf,
@@ -2558,16 +2627,13 @@ def main():
                 host=host,
                 db_records=db_records,
                 history_records=history_records,
+                on_conversation=_stream_conv,
             )
+            nc = convs_total - before_convs
+            ni = implicit_total - before_implicit
+            per_store[label] = (nc, ni, stats)
 
-            for c in convs + implicit:
-                c['datastore'] = label
-                c['installation'] = str(path)
-
-            all_records.extend(convs + implicit)
-            per_store[label] = (len(convs), len(implicit), stats)
-
-            if convs or implicit or stats.get('summaries'):
+            if nc or ni or stats.get('summaries'):
                 print(
                     f"   🧠 {stats.get('summaries', 0)} summaries, "
                     f"{stats.get('bodies', 0)} encrypted bodies, "
@@ -2575,12 +2641,12 @@ def main():
                     f"{stats.get('brain_artifacts', 0)} brain artifacts"
                 )
                 print(
-                    f"      → {len(convs)} conversation records "
+                    f"      → {nc} conversation records "
                     f"({stats.get('via_api', 0)} via API, "
                     f"{stats.get('via_transcript', 0)} via transcript logs, "
                     f"{stats.get('via_fts', 0)} via SQLite FTS, "
                     f"{stats.get('placeholder_resolved', 0)} placeholders resolved), "
-                    f"{len(implicit)} implicit records"
+                    f"{ni} implicit records"
                 )
             else:
                 print("   ⚠️  No Antigravity data found here")
@@ -2589,14 +2655,12 @@ def main():
         print("=" * 80)
         print("EXTRACTION COMPLETE")
         print("=" * 80)
-        print(f"Total records: {len(all_records):,}")
+        print(f"Total records: {records_total:,}")
 
-        if not all_records:
+        if not records_total:
             print("No records found!")
             return
 
-        convs_total = sum(c for c, _, _ in per_store.values())
-        implicit_total = sum(i for _, i, _ in per_store.values())
         via_api_total = sum(s.get('via_api', 0) for _, _, s in per_store.values())
         via_tr_total = sum(s.get('via_transcript', 0) for _, _, s in per_store.values())
         via_fts_total = sum(s.get('via_fts', 0) for _, _, s in per_store.values())
@@ -2613,9 +2677,6 @@ def main():
             print(f"  {label:20} [{surf:18}] {nc:5,} conversations, {ni:5,} implicit")
         print()
 
-        # Save: per-chat JSON + metadata.json under <export_dir>/<readable_time>/chats/
-        from extraction_helpers import resolve_export_dir, write_chat_exports
-        export_dir = resolve_export_dir('antigravity', arg_export_dir)
         meta_payload = None
         if db_records or history_records:
             meta_payload = {'source': 'antigravity'}
@@ -2623,16 +2684,17 @@ def main():
                 meta_payload['databases'] = db_records
             if history_records:
                 meta_payload['cli_history'] = history_records
-        run_dir, chats_dir, written = write_chat_exports(
-            all_records,
-            'antigravity',
-            export_dir=export_dir,
-            db_metadata=meta_payload,
-        )
+
+        if run_dir is None:
+            run_dir, chats_dir = make_chats_run_dir(
+                'antigravity', export_dir=export_dir
+            )
         print(f"Total conversations: {convs_total:,}")
-        print(f"✅ Saved {len(written)} chat record(s) to {chats_dir}")
+        print(f"✅ Saved {records_total} chat record(s) to {chats_dir}")
+        print(f"   Size: {total_bytes / 1024 / 1024:.2f} MB")
         if meta_payload:
-            print(f"   DB/CLI metadata: {run_dir / 'db_metadata.json'}")
+            meta_path = write_json_file(run_dir / 'db_metadata.json', meta_payload)
+            print(f"   DB/CLI metadata: {meta_path}")
     finally:
         # Clean up any standalone language servers we launched ourselves.
         for store_path, proc in launched_procs:

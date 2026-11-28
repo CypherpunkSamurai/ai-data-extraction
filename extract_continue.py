@@ -9,13 +9,14 @@ from pathlib import Path
 
 from extraction_helpers import (
     ensure_unicode_stdio,
+    make_chats_run_dir,
     parse_export_dir_arg,
     read_text_lossless,
-    write_chat_exports,
+    write_chat_record,
 )
 
 
-def extract_continue_sessions():
+def extract_continue_sessions(on_conversation=None):
     """Extract all Continue sessions"""
     continue_dir = Path.home() / ".continue/sessions"
 
@@ -127,7 +128,10 @@ def extract_continue_sessions():
                 for opt_k in ('mode', 'selectedProfileModel', 'contextItems', 'usage'):
                     if data.get(opt_k) is not None:
                         conv[opt_k] = data[opt_k]
-                conversations.append(conv)
+                if on_conversation is not None:
+                    on_conversation(conv)
+                else:
+                    conversations.append(conv)
 
         except Exception as e:
             print(f"Error processing {session_file}: {e}")
@@ -143,34 +147,55 @@ def main():
     print("=" * 80)
     print()
 
-    conversations = extract_continue_sessions()
+    run_dir = None
+    chats_dir = None
+    used_ids = set()
 
-    if not conversations:
+    stats_total = 0
+    total_messages = 0
+    with_tools = 0
+    with_reasoning = 0
+    total_bytes = 0
+
+    def _stream_conv(conv):
+        nonlocal run_dir, chats_dir, stats_total, total_messages
+        nonlocal with_tools, with_reasoning, total_bytes
+        if run_dir is None:
+            run_dir, chats_dir = make_chats_run_dir(
+                'continue', export_dir=export_dir
+            )
+        idx = stats_total
+        msgs = conv.get('messages', [])
+        total_messages += len(msgs)
+        if any('tool_calls' in m or 'tool_results' in m for m in msgs):
+            with_tools += 1
+        if any('reasoning' in m for m in msgs):
+            with_reasoning += 1
+        _, chat_file, meta_file = write_chat_record(
+            chats_dir, conv, index=idx, used_ids=used_ids
+        )
+        stats_total += 1
+        total_bytes += chat_file.stat().st_size + meta_file.stat().st_size
+
+    extract_continue_sessions(on_conversation=_stream_conv)
+
+    if stats_total == 0:
         print("❌ No Continue sessions found!")
         return
 
-    print(f"✅ Found {len(conversations)} conversations")
-
-    total_messages = sum(len(c['messages']) for c in conversations)
-    with_tools = sum(
-        1 for c in conversations
-        if any('tool_calls' in m or 'tool_results' in m for m in c['messages'])
-    )
-    with_reasoning = sum(
-        1 for c in conversations
-        if any('reasoning' in m for m in c['messages'])
-    )
+    print(f"✅ Found {stats_total} conversations")
 
     print(f"Total messages: {total_messages}")
     print(f"With tool use: {with_tools}")
     print(f"With reasoning: {with_reasoning}")
     print()
 
-    run_dir, chats_dir, written = write_chat_exports(
-        conversations, 'continue', export_dir=export_dir
-    )
-    total_bytes = sum(cf.stat().st_size + mf.stat().st_size for _, cf, mf in written)
-    print(f"✅ Saved {len(written)} chat(s) to: {chats_dir}")
+    if run_dir is None:
+        run_dir, chats_dir = make_chats_run_dir(
+            'continue', export_dir=export_dir
+        )
+
+    print(f"✅ Saved {stats_total} chat(s) to: {chats_dir}")
     print(f"   Size: {total_bytes / 1024:.2f} KB")
 
 
