@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -83,7 +84,8 @@ class SharedSessionTests(unittest.TestCase):
         self.assertNotIn('settings', result[0])
 
     def test_prompt_history_readonly_snapshot_includes_live_wal_and_escaped_path(self):
-        root = self.root / 'uri#? space'; root.mkdir()
+        # '?' is illegal in Windows filenames; keep '#' + space coverage there.
+        root = self.root / ('uri#? space' if os.name != 'nt' else 'uri# space'); root.mkdir()
         db = root / 'history.db'
         writer = sqlite3.connect(db)
         self.addCleanup(writer.close)

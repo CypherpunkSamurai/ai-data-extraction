@@ -3,6 +3,8 @@ import re
 import json
 import logging
 import argparse
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, asdict
 from typing import Optional, Dict, Any, List
 from datetime import datetime, timezone
@@ -16,14 +18,20 @@ logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
 )
 
-# Optional dependency for bypassing Cloudflare TLS fingerprinting
+# Optional dependencies for bypassing Cloudflare TLS fingerprinting.
+# Neither is required at import time (parsing tests mock fetch_html);
+# fetch_html falls back to stdlib urllib when both are missing.
+_requests = None  # type: ignore[assignment]
 try:
     from curl_cffi import requests as cffi_requests
 
     HAS_CURL_CFFI = True
 except ImportError:
     HAS_CURL_CFFI = False
-    import requests
+    try:
+        import requests as _requests
+    except ImportError:  # pragma: no cover - stdlib urllib fallback below
+        _requests = None  # type: ignore[assignment]
 
 
 @dataclass
@@ -42,7 +50,9 @@ class ChatGPTShareExtractor:
 
     def __init__(self, url: str):
         self.url = url
-        self.session = requests.Session() if not HAS_CURL_CFFI else None
+        self.session = (
+            _requests.Session() if _requests is not None and not HAS_CURL_CFFI else None
+        )
         self.headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
@@ -67,8 +77,14 @@ class ChatGPTShareExtractor:
                 response = cffi_requests.get(
                     self.url, impersonate="chrome120", timeout=20
                 )
+            elif self.session is not None:
+                response = self.session.get(
+                    self.url, headers=self.headers, timeout=20
+                )
             else:
-                response = self.session.get(self.url, headers=self.headers, timeout=20)
+                request = urllib.request.Request(self.url, headers=self.headers)
+                with urllib.request.urlopen(request, timeout=20) as response:
+                    return response.read().decode("utf-8", errors="replace")
             response.raise_for_status()
             return response.text
         except Exception as e:

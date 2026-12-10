@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -12,6 +13,10 @@ class CursorDatabasePathTests(unittest.TestCase):
     def test_uri_characters_preserve_conversations_in_all_cursor_formats(self):
         with tempfile.TemporaryDirectory() as directory:
             for name in ["plain", "project #1", "project?query", "project%20literal"]:
+                # '?' is illegal in Windows filenames (WinError 123); the
+                # URI-escaping case it exercises only exists on POSIX.
+                if os.name == "nt" and "?" in name:
+                    continue
                 root = Path(directory) / name
                 root.mkdir()
                 database = root / "store.db"
